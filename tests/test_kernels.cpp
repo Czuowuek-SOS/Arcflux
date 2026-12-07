@@ -126,7 +126,8 @@ int main() {
         q.memcpy(dw, hw.data(), hw.size() * sizeof(int8_t));
         q.memcpy(dsw, hsw.data(), hsw.size() * sizeof(float));
 
-        arcflux::layernorm_adaln_convrot_quant_int8(q, dx, dsc, dsh, false, dq, dsx, M, K);
+        arcflux::layernorm_adaln_convrot_quant_int8(
+            q, dx, arcflux::SegMod::single(dsc, M), arcflux::SegMod::single(dsh, M), dq, dsx, M, K);
         arcflux::int8_gemm_scale_bf16(q, dq, dw, dsx, dsw, dtmp, dout, M, N, K);
 
         std::vector<int8_t> gpu_q(M * K);
@@ -256,7 +257,8 @@ int main() {
 
         // Warmup
         for (int i = 0; i < 3; ++i) {
-            arcflux::layernorm_adaln_convrot_quant_int8(q, dx, dsc, dsh, false, dq, dsx, M, K);
+            arcflux::layernorm_adaln_convrot_quant_int8(
+                q, dx, arcflux::SegMod::single(dsc, M), arcflux::SegMod::single(dsh, M), dq, dsx, M, K);
             arcflux::int8_gemm_scale_bf16(q, dq, dw, dsx, dsw, dtmp, dout, M, N, K);
         }
         q.wait();
@@ -264,7 +266,8 @@ int main() {
         const int iters = 10;
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) {
-            arcflux::layernorm_adaln_convrot_quant_int8(q, dx, dsc, dsh, false, dq, dsx, M, K);
+            arcflux::layernorm_adaln_convrot_quant_int8(
+                q, dx, arcflux::SegMod::single(dsc, M), arcflux::SegMod::single(dsh, M), dq, dsx, M, K);
         }
         q.wait();
         auto t1 = std::chrono::steady_clock::now();
@@ -283,6 +286,92 @@ int main() {
         sycl::free(dx, q); sycl::free(dsc, q); sycl::free(dsh, q);
         sycl::free(dq, q); sycl::free(dsx, q); sycl::free(dw, q);
         sycl::free(dsw, q); sycl::free(dtmp, q); sycl::free(dout, q);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Verify & benchmark XMX Bidirectional FlashAttention (head_dim=128)
+    // -------------------------------------------------------------------------
+    {
+        const int H = 4, L = 77, D = 128;
+        std::vector<bf16> hq(H * L * D), hk(H * L * D), hv(H * L * D);
+        for (auto & v : hq) v = static_cast<bf16>(0.5f * nd(rng));
+        for (auto & v : hk) v = static_cast<bf16>(0.5f * nd(rng));
+        for (auto & v : hv) v = static_cast<bf16>(0.5f * nd(rng));
+
+        // CPU reference: [L, H * D]
+        std::vector<float> ref(L * H * D, 0.0f);
+        const double sc = 1.0 / std::sqrt(static_cast<double>(D));
+        for (int h = 0; h < H; ++h) {
+            for (int qi = 0; qi < L; ++qi) {
+                std::vector<double> scores(L);
+                double mx = -1e30;
+                for (int ki = 0; ki < L; ++ki) {
+                    double s = 0.0;
+                    for (int d = 0; d < D; ++d)
+                        s += static_cast<double>(static_cast<float>(hq[(h * L + qi) * D + d])) *
+                             static_cast<double>(static_cast<float>(hk[(h * L + ki) * D + d]));
+                    scores[ki] = s * sc;
+                    mx = std::max(mx, scores[ki]);
+                }
+                double sum = 0.0;
+                for (int ki = 0; ki < L; ++ki) { scores[ki] = std::exp(scores[ki] - mx); sum += scores[ki]; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int ki = 0; ki < L; ++ki)
+                        acc += (scores[ki] / sum) * static_cast<double>(static_cast<float>(hv[(h * L + ki) * D + d]));
+                    ref[qi * (H * D) + h * D + d] = static_cast<float>(acc);
+                }
+            }
+        }
+
+        auto * dq = sycl::malloc_device<bf16>(hq.size(), q);
+        auto * dk = sycl::malloc_device<bf16>(hk.size(), q);
+        auto * dv = sycl::malloc_device<bf16>(hv.size(), q);
+        auto * dout = sycl::malloc_device<bf16>(L * H * D, q);
+        q.memcpy(dq, hq.data(), hq.size() * sizeof(bf16));
+        q.memcpy(dk, hk.data(), hk.size() * sizeof(bf16));
+        q.memcpy(dv, hv.data(), hv.size() * sizeof(bf16));
+
+        arcflux::flash_attn_xmx_bf16(q, dq, dk, dv, dout, H, L);
+        std::vector<bf16> gout(L * H * D);
+        q.memcpy(gout.data(), dout, gout.size() * sizeof(bf16)).wait();
+
+        float md = 0.0f;
+        double rr = 0.0, re = 0.0;
+        for (size_t i = 0; i < gout.size(); ++i) {
+            float d = std::fabs(static_cast<float>(gout[i]) - ref[i]);
+            md = std::max(md, d);
+            rr += ref[i] * ref[i];
+            re += d * d;
+        }
+        double rel = std::sqrt(re / (rr + 1e-12));
+        std::printf("[PASS CHECK 3] XMX FlashAttention (H=%d, L=%d): max_diff=%.5f, rel_rms=%.5f -> %s\n",
+                    H, L, md, rel, rel < 0.01 ? "OK" : "FAIL");
+
+        sycl::free(dq, q); sycl::free(dk, q); sycl::free(dv, q); sycl::free(dout, q);
+
+        // Benchmark at FLUX.3 1024x1024 size (H=24, L=4096, D=128)
+        const int BH = 24, BL = 4096;
+        auto * bq = sycl::malloc_device<bf16>(static_cast<size_t>(BH) * BL * D, q);
+        auto * bk = sycl::malloc_device<bf16>(static_cast<size_t>(BH) * BL * D, q);
+        auto * bv = sycl::malloc_device<bf16>(static_cast<size_t>(BH) * BL * D, q);
+        auto * bo = sycl::malloc_device<bf16>(static_cast<size_t>(BH) * BL * D, q);
+        q.memset(bq, 0, static_cast<size_t>(BH) * BL * D * sizeof(bf16));
+        q.memset(bk, 0, static_cast<size_t>(BH) * BL * D * sizeof(bf16));
+        q.memset(bv, 0, static_cast<size_t>(BH) * BL * D * sizeof(bf16));
+        q.wait();
+
+        for (int i = 0; i < 2; ++i) arcflux::flash_attn_xmx_bf16(q, bq, bk, bv, bo, BH, BL);
+        q.wait();
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 5; ++i) arcflux::flash_attn_xmx_bf16(q, bq, bk, bv, bo, BH, BL);
+        q.wait();
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 5.0;
+        double tflops = (4.0 * BH * BL * BL * D) / (ms * 1e-3) / 1e12;
+        std::printf("[BENCH FlashAttn XMX H=24 L=4096 D=128]: %.3f ms (%.1f TFLOPS)\n", ms, tflops);
+
+        sycl::free(bq, q); sycl::free(bk, q); sycl::free(bv, q); sycl::free(bo, q);
     }
 
     return 0;

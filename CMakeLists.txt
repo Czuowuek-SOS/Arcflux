@@ -27,6 +27,7 @@ add_library(arcflux_core STATIC
   src/safetensors_mmap.cpp
   src/gguf_file.cpp
   src/kernels.cpp
+  src/flux3_dit.cpp
 )
 
 target_include_directories(arcflux_core PUBLIC src)
@@ -59,9 +60,32 @@ else()
   message(STATUS "ArcFlux oneMKL SYCL BLAS: OFF")
 endif()
 
+# Optional oneDNN SYCL Graph SDPA (hardware Xe2 XMX FlashAttention + Conv2D for VAE)
+find_library(ARCFLUX_DNNL_LIB dnnl HINTS /usr/local/lib /usr/lib)
+find_path(ARCFLUX_DNNL_INC oneapi/dnnl/dnnl_sycl.hpp HINTS /usr/local/include /usr/include)
+if(ARCFLUX_DNNL_LIB AND ARCFLUX_DNNL_INC)
+  set(_af_dnnl_default ON)
+else()
+  set(_af_dnnl_default OFF)
+endif()
+option(ARCFLUX_ONEDNN "Use oneDNN SYCL Graph SDPA (Xe2 XMX FlashAttention)" ${_af_dnnl_default})
+if(ARCFLUX_ONEDNN)
+  get_filename_component(_af_dnnl_dir "${ARCFLUX_DNNL_LIB}" DIRECTORY)
+  target_include_directories(arcflux_core PUBLIC "${ARCFLUX_DNNL_INC}")
+  target_compile_definitions(arcflux_core PUBLIC ARCFLUX_ONEDNN)
+  target_link_libraries(arcflux_core PUBLIC "${ARCFLUX_DNNL_LIB}")
+  target_link_options(arcflux_core PUBLIC "-Wl,-rpath,${_af_dnnl_dir}")
+  message(STATUS "ArcFlux oneDNN SYCL Graph SDPA: ON (${ARCFLUX_DNNL_LIB})")
+else()
+  message(STATUS "ArcFlux oneDNN SYCL Graph SDPA: OFF")
+endif()
+
 # Diagnostic & kernel verification tool
 add_executable(arcflux-probe tools/probe.cpp)
 target_link_libraries(arcflux-probe PRIVATE arcflux_core)
 
 add_executable(test-kernels tests/test_kernels.cpp)
 target_link_libraries(test-kernels PRIVATE arcflux_core)
+
+add_executable(test-dit tests/test_dit.cpp)
+target_link_libraries(test-dit PRIVATE arcflux_core)

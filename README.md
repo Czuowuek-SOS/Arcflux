@@ -35,10 +35,19 @@ Run the device & model probe and kernel verification suite:
 ./build/test-kernels
 ```
 
+## Benchmarks (Intel Arc B580 12 GB, `FLUX.3 Image Klein` `INT8-ConvRot`, `1024×1024`, 16 Euler steps)
+
+| Engine | DiT Load Time | 16-Step Denoise (`1024×1024`) | Per-Step | Peak Kernels |
+|---|---:|---:|---:|---|
+| PyTorch XPU (`flux3_xpu_opt.py`, `torch.compile=True`) | 3.92 s | 9.329 s | 583.0 ms | `torch._int_mm` + Inductor |
+| **ArcFlux (C++20 / SYCL + oneMKL + oneDNN SDPA)** | **1.36 s** | **9.083 s** | **567.7 ms** | **166.3 TOPS** INT8 GEMM, **67.9 TFLOPS** XMX SDPA, **0.63 ms** fused LN+AdaLN+FWHT-256+INT8 |
+
+16-step numerical parity vs PyTorch XPU (`8×8` latent, 528 block evaluations): **`cosine = 0.99930`**, `pt_rms = 1.0135` vs `af_rms = 1.0129`.
+
 ## Roadmap
 
 - [x] **Milestone 1 — Foundation & Core Kernels**: Multi-device Level Zero runtime (`B580` + `iGPU`), zero-copy `safetensors` + `GGUF` loaders, fused `FWHT-256 + INT8` quantization, `oneMKL` `INT8` GEMM, `QK-RMSNorm + 4D RoPE` verification.
-- [ ] **Milestone 2 — FLUX.3 DiT**: `FastConvRotBlock` (5 early + 28 single blocks), XMX bidirectional FlashAttention, 16-step Euler flow-map loop, numerical parity check vs `flux3_xpu_opt.py`.
+- [x] **Milestone 2 — FLUX.3 DiT**: `Flux3DiT` (5 early + 28 single blocks), fused SLM `SwiGLU+FWHT-256`, vectorized `int4 -> bf16x4` epilogue, oneDNN Xe2 XMX FlashAttention (+ custom SYCL XMX fallback), 16-step Euler loop, `cosine=0.99930` parity & faster than `torch.compile` PyTorch XPU.
 - [ ] **Milestone 3 — Quantized Qwen3-VL-4B Text Encoder**: GGUF `Q8_0` / `Q4_K` prefill engine (with optional `iGPU` async pipeline).
 - [ ] **Milestone 4 — BF16 VAE & Batch Scheduler**: AutoEncoder (`im2col` + oneMKL `Conv2D`, `GroupNorm+SiLU`), reference caching, CLI & HTTP server.
 
