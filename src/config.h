@@ -21,6 +21,7 @@ struct Config {
     int steps = 16;
     uint64_t seed = 42;
     bool te_igpu = false;
+    bool preview = false;
 };
 
 // Resolve default config path:

@@ -4,6 +4,7 @@
 #include "flux3_dit.h"
 #include "png_write.h"
 #include "qwen3_te.h"
+#include "term_preview.h"
 #include "vae.h"
 
 #include <chrono>
@@ -36,7 +37,9 @@ void print_usage(const char * prog) {
         "  -s, --steps INT         Euler flow-map steps (default: 16)\n"
         "      --seed INT          RNG seed (default: 42)\n"
         "      --te-igpu           Run Qwen3 Text Encoder on integrated GPU (level_zero:1)\n"
-        "      --no-te-igpu        Run Qwen3 Text Encoder on primary GPU (overrides config)\n\n"
+        "      --no-te-igpu        Run Qwen3 Text Encoder on primary GPU (overrides config)\n"
+        "      --preview           Display generated image inline in terminal (Kitty/iTerm2/ANSI)\n"
+        "      --no-preview        Disable inline terminal preview (overrides config)\n\n"
         "Model paths:\n"
         "      --dit PATH          INT8-ConvRot DiT safetensors path\n"
         "      --te PATH           Qwen3-VL-4B GGUF path (Q8_0/Q6_K/Q4_K)\n"
@@ -160,6 +163,8 @@ int main(int argc, char ** argv) {
             else if (a == "--python") cfg.python = need("--python");
             else if (a == "--te-igpu") cfg.te_igpu = true;
             else if (a == "--no-te-igpu") cfg.te_igpu = false;
+            else if (a == "--preview") cfg.preview = true;
+            else if (a == "--no-preview") cfg.preview = false;
             else {
                 std::fprintf(stderr, "Unknown option: %s\n", a.c_str());
                 print_usage(argv[0]);
@@ -311,6 +316,9 @@ int main(int argc, char ** argv) {
                         std::chrono::duration<double>(t2 - t1).count(),
                         std::chrono::duration<double, std::milli>(t3 - t2).count(),
                         cfg.out.c_str());
+            if (cfg.preview) {
+                arcflux::display_terminal_preview(cfg.out, rgb.data(), cfg.width, cfg.height);
+            }
         }
 
         const auto t_total1 = std::chrono::steady_clock::now();

@@ -164,6 +164,13 @@ bool load_config(const std::filesystem::path & path, Config & cfg, std::string *
                     return false;
                 }
                 cfg.te_igpu = b;
+            } else if (key == "preview") {
+                bool b = false;
+                if (!parse_bool(val, b)) {
+                    if (err) *err = path.string() + ":" + std::to_string(lineno) + ": invalid boolean for preview";
+                    return false;
+                }
+                cfg.preview = b;
             }
             // Unknown keys are ignored for forward compatibility
         } catch (const std::exception & e) {
@@ -188,6 +195,10 @@ void apply_env_overrides(Config & cfg) {
     if (auto v = get_env_str("ARCFLUX_TE_IGPU"); !v.empty()) {
         bool b = false;
         if (parse_bool(v, b)) cfg.te_igpu = b;
+    }
+    if (auto v = get_env_str("ARCFLUX_PREVIEW"); !v.empty()) {
+        bool b = false;
+        if (parse_bool(v, b)) cfg.preview = b;
     }
 }
 
@@ -220,7 +231,8 @@ bool save_config(const std::filesystem::path & path, const Config & cfg, std::st
         << "height = " << cfg.height << "\n"
         << "steps = " << cfg.steps << "\n"
         << "seed = " << cfg.seed << "\n"
-        << "te_igpu = " << (cfg.te_igpu ? "true" : "false") << "\n";
+        << "te_igpu = " << (cfg.te_igpu ? "true" : "false") << "\n"
+        << "preview = " << (cfg.preview ? "true" : "false") << "\n";
     return out.good();
 }
 
@@ -239,7 +251,8 @@ std::string format_config(const Config & cfg, const std::filesystem::path & path
        << "  height    = " << cfg.height << "\n"
        << "  steps     = " << cfg.steps << "\n"
        << "  seed      = " << cfg.seed << "\n"
-       << "  te_igpu   = " << (cfg.te_igpu ? "true" : "false") << "\n";
+       << "  te_igpu   = " << (cfg.te_igpu ? "true" : "false") << "\n"
+       << "  preview   = " << (cfg.preview ? "true" : "false") << "\n";
     return os.str();
 }
 

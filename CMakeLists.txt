@@ -31,6 +31,7 @@ add_library(arcflux_core STATIC
   src/flux3_dit.cpp
   src/qwen3_te.cpp
   src/vae.cpp
+  src/term_preview.cpp
 )
 
 target_include_directories(arcflux_core PUBLIC src)
