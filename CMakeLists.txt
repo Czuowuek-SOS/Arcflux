@@ -23,6 +23,7 @@ if(ARCFLUX_AOT)
 endif()
 
 add_library(arcflux_core STATIC
+  src/config.cpp
   src/device.cpp
   src/safetensors_mmap.cpp
   src/gguf_file.cpp

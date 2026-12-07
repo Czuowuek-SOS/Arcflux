@@ -28,12 +28,25 @@ cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Releas
 cmake --build build -j
 ```
 
+Configure default model paths and generation flags persistently (`~/.config/arcflux/config.toml`):
+
+```sh
+./build/arcflux --save-config \
+  --dit /path/to/flux3-image-klein-int8-convrot.safetensors \
+  --te /path/to/Qwen3-VL-4B-Instruct-Q8_0.gguf \
+  --vae /path/to/ae.safetensors \
+  --tokenizer /path/to/tokenizer.json \
+  --width 1024 --height 1024 --steps 16
+
+./build/arcflux --show-config
+```
+
 Generate a `1024×1024` PNG end-to-end (Qwen3-VL-4B GGUF → FLUX.3 INT8-ConvRot DiT → BF16 VAE → PNG):
 
 ```sh
 ./build/arcflux \
   --prompt "A glowing futuristic cyberpunk street in Tokyo at dusk, wet asphalt reflecting neon cyan and amber signs, cinematic 35mm film photography" \
-  --width 1024 --height 1024 --steps 16 --seed 42 --out out.png
+  --seed 42 --out out.png
 ```
 
 Run the device/model probe and kernel verification suite:
