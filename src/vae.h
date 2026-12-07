@@ -77,4 +77,70 @@ private:
     ConvW conv_out_;
 };
 
+class Flux3VaeEncoder {
+public:
+    Flux3VaeEncoder(sycl::queue & q, const std::string & ae_safetensors_path);
+    ~Flux3VaeEncoder();
+    Flux3VaeEncoder(const Flux3VaeEncoder &) = delete;
+    Flux3VaeEncoder & operator=(const Flux3VaeEncoder &) = delete;
+
+    // Encode RGB uint8 [H * W * 3] (H, W multiples of 16) -> FLUX.3 normalized latents [(H/16)*(W/16)*128] bf16.
+    std::vector<bf16> encode_rgb_to_latents(const uint8_t * rgb, int H, int W);
+
+    size_t vram_weights_bytes() const { return weight_bytes_; }
+
+private:
+    struct ConvW {
+        bf16 * w = nullptr;
+        bf16 * b = nullptr;
+        int c_out = 0;
+        int c_in = 0;
+        int k = 1;
+    };
+
+    struct NormW {
+        float * w = nullptr;
+        float * b = nullptr;
+        int c = 0;
+    };
+
+    struct ResBlockW {
+        NormW norm1, norm2;
+        ConvW conv1, conv2;
+        bool has_shortcut = false;
+        ConvW shortcut;
+    };
+
+    struct MidAttnW {
+        NormW norm;
+        ConvW q, k, v, proj_out;
+    };
+
+    struct DownLevelW {
+        ResBlockW blocks[2];
+        bool has_downsample = false;
+        ConvW downsample_conv;
+    };
+
+    void conv2d_nhwc(const ConvW & cw, const bf16 * in, bf16 * out, int H, int W, bf16 * im2col_buf, int max_strip_rows);
+    void downsample_conv_nhwc(const ConvW & cw, const bf16 * in, bf16 * out, int H_in, int W_in, bf16 * im2col_buf, int max_strip_rows);
+    void run_resblock(const ResBlockW & rb, const bf16 * in, bf16 * out, bf16 * tmp, int H, int W, bf16 * im2col_buf, int max_strip_rows);
+    void run_mid_attn(const bf16 * in, bf16 * out, bf16 * tmp, int H, int W);
+
+    sycl::queue & q_;
+    size_t weight_bytes_ = 0;
+    std::vector<void *> owned_ptrs_;
+
+    std::vector<float> bn_mean_;  // [128] host f32
+    std::vector<float> bn_std_;   // [128] host f32 (sqrt(var + 1e-4))
+
+    ConvW conv_in_;
+    DownLevelW down_[4];  // executed in order 0 -> 1 -> 2 -> 3
+    ResBlockW mid_b1_, mid_b2_;
+    MidAttnW mid_attn_;
+    NormW norm_out_;
+    ConvW conv_out_;
+    ConvW quant_conv_;
+};
+
 }  // namespace arcflux

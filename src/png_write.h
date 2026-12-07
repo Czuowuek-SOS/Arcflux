@@ -11,7 +11,7 @@
 
 namespace arcflux {
 
-inline void write_png_rgb(const std::string & path, int width, int height, const uint8_t * rgb) {
+inline std::vector<uint8_t> encode_png_rgb(int width, int height, const uint8_t * rgb) {
     auto write_be32 = [](std::vector<uint8_t> & buf, uint32_t v) {
         buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
         buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
@@ -29,12 +29,11 @@ inline void write_png_rgb(const std::string & path, int width, int height, const
         write_be32(out, static_cast<uint32_t>(crc));
     };
 
-    // Prepare raw scanlines with filter byte 0 per row
     const size_t row_bytes = static_cast<size_t>(width) * 3;
     std::vector<uint8_t> raw(static_cast<size_t>(height) * (1 + row_bytes));
     for (int y = 0; y < height; ++y) {
         uint8_t * dst = raw.data() + static_cast<size_t>(y) * (1 + row_bytes);
-        dst[0] = 0;  // filter type None
+        dst[0] = 0;
         std::copy(rgb + static_cast<size_t>(y) * row_bytes,
                   rgb + static_cast<size_t>(y + 1) * row_bytes,
                   dst + 1);
@@ -43,7 +42,7 @@ inline void write_png_rgb(const std::string & path, int width, int height, const
     uLongf comp_bound = compressBound(static_cast<uLong>(raw.size()));
     std::vector<uint8_t> comp(comp_bound);
     if (compress2(comp.data(), &comp_bound, raw.data(), static_cast<uLong>(raw.size()), 6) != Z_OK) {
-        throw std::runtime_error("write_png_rgb: zlib compress2 failed");
+        throw std::runtime_error("encode_png_rgb: zlib compress2 failed");
     }
     comp.resize(comp_bound);
 
@@ -54,15 +53,19 @@ inline void write_png_rgb(const std::string & path, int width, int height, const
     std::vector<uint8_t> ihdr;
     write_be32(ihdr, static_cast<uint32_t>(width));
     write_be32(ihdr, static_cast<uint32_t>(height));
-    ihdr.push_back(8);  // bit depth
-    ihdr.push_back(2);  // color type: RGB
-    ihdr.push_back(0);  // compression
-    ihdr.push_back(0);  // filter
-    ihdr.push_back(0);  // interlace
+    ihdr.push_back(8);
+    ihdr.push_back(2);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
     append_chunk(png, "IHDR", ihdr.data(), ihdr.size());
     append_chunk(png, "IDAT", comp.data(), comp.size());
     append_chunk(png, "IEND", nullptr, 0);
+    return png;
+}
 
+inline void write_png_rgb(const std::string & path, int width, int height, const uint8_t * rgb) {
+    auto png = encode_png_rgb(width, height, rgb);
     FILE * f = std::fopen(path.c_str(), "wb");
     if (!f) throw std::runtime_error("write_png_rgb: cannot open '" + path + "'");
     if (std::fwrite(png.data(), 1, png.size(), f) != png.size()) {

@@ -22,6 +22,8 @@ if(ARCFLUX_AOT)
   list(APPEND ARCFLUX_SYCL_FLAGS -fsycl-targets=${_af_targets})
 endif()
 
+find_package(ZLIB REQUIRED)
+
 add_library(arcflux_core STATIC
   src/config.cpp
   src/device.cpp
@@ -31,10 +33,15 @@ add_library(arcflux_core STATIC
   src/flux3_dit.cpp
   src/qwen3_te.cpp
   src/vae.cpp
+  src/img_io.cpp
+  src/ref_cache.cpp
+  src/engine.cpp
+  src/http_server.cpp
   src/term_preview.cpp
 )
 
 target_include_directories(arcflux_core PUBLIC src)
+target_link_libraries(arcflux_core PUBLIC ZLIB::ZLIB)
 target_compile_options(arcflux_core PUBLIC ${ARCFLUX_SYCL_FLAGS} -O3 -Wall -Wextra)
 target_link_options(arcflux_core PUBLIC ${ARCFLUX_SYCL_FLAGS})
 
@@ -97,6 +104,5 @@ target_link_libraries(test-dit PRIVATE arcflux_core)
 add_executable(test-qwen3-te tests/test_qwen3_te.cpp)
 target_link_libraries(test-qwen3-te PRIVATE arcflux_core)
 
-find_package(ZLIB REQUIRED)
 add_executable(arcflux tools/arcflux_cli.cpp)
-target_link_libraries(arcflux PRIVATE arcflux_core ZLIB::ZLIB)
+target_link_libraries(arcflux PRIVATE arcflux_core)

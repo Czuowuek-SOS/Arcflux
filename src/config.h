@@ -20,8 +20,13 @@ struct Config {
     int height = 1024;
     int steps = 16;
     uint64_t seed = 42;
+    int ref_max_side = 1024;
     bool te_igpu = false;
     bool preview = false;
+
+    // Server defaults
+    std::string host = "127.0.0.1";
+    int port = 8188;
 };
 
 // Resolve default config path:

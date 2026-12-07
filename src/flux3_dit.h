@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace arcflux {
@@ -59,7 +60,13 @@ public:
         const bf16 * cond_tokens_bf16,
         const float * cond_ids,
         int n_cond,
-        const std::vector<float> & schedule);
+        const std::vector<float> & schedule,
+        const std::string & cond_cache_key = "",
+        bool * cond_cache_hit = nullptr);
+
+    void release_scratch() { free_scratch(); }
+    void clear_cond_cache() { cond_block_cache_.clear(); }
+    size_t cond_cache_entries() const { return cond_block_cache_.size(); }
 
     size_t vram_weights_bytes() const { return weight_bytes_; }
 
@@ -129,6 +136,9 @@ private:
     bf16 * final_linear_w_ = nullptr;     // [128, 3072]
 
     Scratch scratch_;
+
+    // Tier-2 RAM cache for early cond_blocks_[0..4] outputs: key -> [n_steps][n_cond * 3072] bf16
+    std::unordered_map<std::string, std::vector<std::vector<bf16>>> cond_block_cache_;
 };
 
 }  // namespace arcflux

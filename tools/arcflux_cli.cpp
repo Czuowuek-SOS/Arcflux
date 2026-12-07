@@ -1,9 +1,12 @@
-// ArcFlux CLI: End-to-end FLUX.3 Image Klein (Qwen3-VL-4B GGUF + INT8-ConvRot DiT + BF16 VAE -> PNG).
+// ArcFlux CLI & Resident HTTP Server/Daemon for FLUX.3 Image Klein on Intel Arc Battlemage.
 #include "config.h"
 #include "device.h"
+#include "engine.h"
 #include "flux3_dit.h"
+#include "http_server.h"
 #include "png_write.h"
 #include "qwen3_te.h"
+#include "ref_cache.h"
 #include "term_preview.h"
 #include "vae.h"
 
@@ -12,9 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <memory>
 #include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,7 +28,8 @@ void print_usage(const char * prog) {
     std::printf(
         "ArcFlux - Native SYCL/Level Zero FLUX.3 Image Klein engine for Intel Arc Battlemage\n\n"
         "Usage:\n"
-        "  %s --prompt \"...\" [options]\n"
+        "  %s --prompt \"...\" [options]       Generate a single image (one-shot)\n"
+        "  %s --serve [options]              Start resident HTTP server (models kept in VRAM)\n"
         "  %s --save-config [options]        Save default paths and flags persistently\n"
         "  %s --show-config                  Show active config file and effective defaults\n\n"
         "Generation options:\n"
@@ -36,10 +39,19 @@ void print_usage(const char * prog) {
         "  -H, --height INT        Image height, multiple of 16 (default: 1024)\n"
         "  -s, --steps INT         Euler flow-map steps (default: 16)\n"
         "      --seed INT          RNG seed (default: 42)\n"
+        "  -r, --ref PATH          Reference image path (repeatable; latents cached on disk)\n"
+        "      --ref-max-side INT  Max side length for reference images (default: 1024)\n"
         "      --te-igpu           Run Qwen3 Text Encoder on integrated GPU (level_zero:1)\n"
         "      --no-te-igpu        Run Qwen3 Text Encoder on primary GPU (overrides config)\n"
         "      --preview           Display generated image inline in terminal (Kitty/iTerm2/ANSI)\n"
         "      --no-preview        Disable inline terminal preview (overrides config)\n\n"
+        "Server & Daemon options:\n"
+        "      --serve             Run resident HTTP server (GET /health, POST /v1/images/generations, POST /v1/generate)\n"
+        "      --host ADDR         Bind address (default: 127.0.0.1)\n"
+        "      --port INT          Bind port (default: 8188)\n"
+        "      --daemon            Fork into background daemon (requires --serve)\n"
+        "      --pid-file PATH     Write daemon PID to file\n"
+        "      --log-file PATH     Redirect daemon stdout/stderr to log file (default: /tmp/arcflux-daemon.log)\n\n"
         "Model paths:\n"
         "      --dit PATH          INT8-ConvRot DiT safetensors path\n"
         "      --te PATH           Qwen3-VL-4B GGUF path (Q8_0/Q6_K/Q4_K)\n"
@@ -52,68 +64,13 @@ void print_usage(const char * prog) {
         "      --show-config       Print effective configuration and exit\n"
         "  -h, --help              Show this help message\n\n"
         "Precedence: built-in defaults < config.toml < ARCFLUX_* env vars < CLI flags.\n",
-        prog, prog, prog, cfg_path.c_str());
-}
-
-std::string shell_quote(const std::string & s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    out += "'";
-    return out;
-}
-
-bool tokenize_via_helper(
-    const std::string & python_bin,
-    const std::string & helper_script,
-    const std::string & tokenizer_path,
-    const std::string & prompt,
-    std::vector<int32_t> & ids,
-    std::vector<uint8_t> & mask) {
-    std::string py = python_bin.empty() ? "python3" : python_bin;
-    std::string cmd = shell_quote(py) + " " + shell_quote(helper_script) +
-                      " --tokenizer " + shell_quote(tokenizer_path) +
-                      " --prompt " + shell_quote(prompt);
-
-    FILE * pipe = ::popen(cmd.c_str(), "r");
-    if (!pipe) return false;
-    std::string json;
-    char buf[4096];
-    while (size_t n = std::fread(buf, 1, sizeof(buf), pipe)) json.append(buf, n);
-    int rc = ::pclose(pipe);
-    if (rc != 0 || json.empty()) return false;
-
-    auto parse_int_array = [&](const std::string & key, std::vector<int> & dst) -> bool {
-        size_t p = json.find("\"" + key + "\"");
-        if (p == std::string::npos) return false;
-        size_t lb = json.find('[', p);
-        size_t rb = json.find(']', lb);
-        if (lb == std::string::npos || rb == std::string::npos) return false;
-        std::istringstream iss(json.substr(lb + 1, rb - lb - 1));
-        std::string item;
-        while (std::getline(iss, item, ',')) {
-            if (!item.empty()) dst.push_back(std::stoi(item));
-        }
-        return !dst.empty();
-    };
-
-    std::vector<int> raw_ids, raw_mask;
-    if (!parse_int_array("ids", raw_ids) || !parse_int_array("mask", raw_mask) || raw_ids.size() != raw_mask.size()) {
-        return false;
-    }
-    ids.assign(raw_ids.begin(), raw_ids.end());
-    mask.resize(raw_mask.size());
-    for (size_t i = 0; i < raw_mask.size(); ++i) mask[i] = static_cast<uint8_t>(raw_mask[i]);
-    return true;
+        prog, prog, prog, prog, cfg_path.c_str());
 }
 
 }  // namespace
 
 int main(int argc, char ** argv) {
     try {
-        // First pass: check --help and --config so config file is loaded before applying CLI overrides.
         std::filesystem::path config_path = arcflux::default_config_path();
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -137,8 +94,13 @@ int main(int argc, char ** argv) {
         arcflux::apply_env_overrides(cfg);
 
         std::string prompt;
+        std::vector<std::string> ref_paths;
         bool save_cfg = false;
         bool show_cfg = false;
+        bool serve_mode = false;
+        bool daemon_mode = false;
+        std::string pid_file;
+        std::string log_file;
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -150,12 +112,20 @@ int main(int argc, char ** argv) {
             else if (a == "--config") { (void)need("--config"); }
             else if (a == "--save-config") save_cfg = true;
             else if (a == "--show-config") show_cfg = true;
+            else if (a == "--serve" || a == "serve") serve_mode = true;
+            else if (a == "--daemon") daemon_mode = true;
+            else if (a == "--host") cfg.host = need("--host");
+            else if (a == "--port") cfg.port = std::stoi(need("--port"));
+            else if (a == "--pid-file") pid_file = need("--pid-file");
+            else if (a == "--log-file") log_file = need("--log-file");
             else if (a == "-p" || a == "--prompt") prompt = need("--prompt");
             else if (a == "-o" || a == "--out") cfg.out = need("--out");
             else if (a == "-W" || a == "--width") cfg.width = std::stoi(need("--width"));
             else if (a == "-H" || a == "--height") cfg.height = std::stoi(need("--height"));
             else if (a == "-s" || a == "--steps") cfg.steps = std::stoi(need("--steps"));
             else if (a == "--seed") cfg.seed = std::stoull(need("--seed"));
+            else if (a == "-r" || a == "--ref") ref_paths.push_back(need("--ref"));
+            else if (a == "--ref-max-side") cfg.ref_max_side = std::stoi(need("--ref-max-side"));
             else if (a == "--dit") cfg.dit = need("--dit");
             else if (a == "--te") cfg.te = need("--te");
             else if (a == "--vae") cfg.vae = need("--vae");
@@ -189,7 +159,7 @@ int main(int argc, char ** argv) {
             }
             cfg_loaded = true;
             std::printf("Saved configuration to %s\n", config_path.c_str());
-            if (prompt.empty() && !show_cfg) {
+            if (prompt.empty() && !show_cfg && !serve_mode) {
                 return 0;
             }
         }
@@ -197,12 +167,6 @@ int main(int argc, char ** argv) {
         if (show_cfg) {
             std::printf("%s", arcflux::format_config(cfg, config_path, cfg_loaded).c_str());
             return 0;
-        }
-
-        if (prompt.empty()) {
-            std::fprintf(stderr, "Error: --prompt is required (or pass --show-config / --save-config).\n");
-            print_usage(argv[0]);
-            return 2;
         }
 
         auto require_path = [&](const std::string & val, const char * flag) {
@@ -214,14 +178,6 @@ int main(int argc, char ** argv) {
             }
             return true;
         };
-        if (!require_path(cfg.dit, "--dit") ||
-            !require_path(cfg.te, "--te") ||
-            !require_path(cfg.vae, "--vae") ||
-            !require_path(cfg.tokenizer, "--tokenizer")) {
-            return 2;
-        }
-
-        const auto t_total0 = std::chrono::steady_clock::now();
 
         // Locate helper script relative to binary
         std::filesystem::path exe_dir = std::filesystem::weakly_canonical(argv[0]).parent_path();
@@ -234,21 +190,89 @@ int main(int argc, char ** argv) {
             return 1;
         }
 
+        // Resident HTTP Server / Daemon mode
+        if (serve_mode) {
+            if (!require_path(cfg.dit, "--dit") ||
+                !require_path(cfg.te, "--te") ||
+                !require_path(cfg.vae, "--vae") ||
+                !require_path(cfg.tokenizer, "--tokenizer")) {
+                return 2;
+            }
+            if (daemon_mode) {
+                arcflux::daemonize_process(pid_file, log_file);
+            }
+            arcflux::ResidentEngine engine(cfg, helper);
+            arcflux::ServerOptions sopts;
+            sopts.host = cfg.host;
+            sopts.port = cfg.port;
+            sopts.daemon = daemon_mode;
+            sopts.pid_file = pid_file;
+            sopts.log_file = log_file;
+            sopts.default_width = cfg.width;
+            sopts.default_height = cfg.height;
+            sopts.default_steps = cfg.steps;
+            sopts.default_seed = cfg.seed;
+            sopts.default_ref_max_side = cfg.ref_max_side;
+            return arcflux::run_http_server(engine, sopts);
+        }
+
+        if (prompt.empty()) {
+            std::fprintf(stderr, "Error: --prompt is required (or pass --serve / --show-config / --save-config).\n");
+            print_usage(argv[0]);
+            return 2;
+        }
+
+        if (!require_path(cfg.dit, "--dit") ||
+            !require_path(cfg.te, "--te") ||
+            !require_path(cfg.vae, "--vae") ||
+            !require_path(cfg.tokenizer, "--tokenizer")) {
+            return 2;
+        }
+
+        const auto t_total0 = std::chrono::steady_clock::now();
+
         std::vector<int32_t> tok_ids;
         std::vector<uint8_t> tok_mask;
-        if (!tokenize_via_helper(cfg.python, helper, cfg.tokenizer, prompt, tok_ids, tok_mask)) {
+        if (!arcflux::tokenize_prompt_via_helper(cfg.python, helper, cfg.tokenizer, prompt, tok_ids, tok_mask)) {
             std::fprintf(stderr, "Error: failed to tokenize prompt via %s\n", helper.c_str());
             return 1;
         }
         const int n_txt = static_cast<int>(tok_ids.size());
         std::printf("[1/4] Tokenized prompt -> %d tokens\n", n_txt);
 
-        // Phase 1: Text Encoding (Qwen3-VL-4B GGUF)
         sycl::queue q_dit = arcflux::make_dit_queue();
         auto dit_info = arcflux::describe_device(q_dit.get_device());
         std::printf("[Device] DiT/VAE: %s (free %.2f / %.2f GiB)\n",
                     dit_info.name.c_str(), dit_info.free_bytes / 1073741824.0, dit_info.total_bytes / 1073741824.0);
 
+        // Optional Reference Image Encoding (Tier-1 Disk Cache; lazy VAE Encoder load only on miss!)
+        std::vector<arcflux::bf16> cond_tokens;
+        std::vector<float> cond_ids;
+        std::string cond_key;
+        if (!ref_paths.empty()) {
+            auto t_r0 = std::chrono::steady_clock::now();
+            arcflux::RefLatentCache ref_cache;
+            std::unique_ptr<arcflux::Flux3VaeEncoder> vae_enc;
+            int hits = 0, misses = 0;
+            std::vector<const arcflux::CachedRefLatent *> refs;
+            auto enc_fn = [&](const uint8_t * rgb, int H, int W) {
+                if (!vae_enc) vae_enc = std::make_unique<arcflux::Flux3VaeEncoder>(q_dit, cfg.vae);
+                return vae_enc->encode_rgb_to_latents(rgb, H, W);
+            };
+            for (const auto & rp : ref_paths) {
+                bool hit = false;
+                refs.push_back(&ref_cache.get_or_encode_file(rp, cfg.ref_max_side, enc_fn, &hit));
+                if (hit) ++hits; else ++misses;
+            }
+            arcflux::pack_ref_latents(refs, cond_tokens, cond_ids, cond_key);
+            auto t_r1 = std::chrono::steady_clock::now();
+            std::printf("[Ref] %zu reference(s) -> %zu cond tokens (cache hits=%d, misses=%d, %.1f ms)\n",
+                        ref_paths.size(), cond_ids.size() / 4, hits, misses,
+                        std::chrono::duration<double, std::milli>(t_r1 - t_r0).count());
+        }
+        const int n_cond = static_cast<int>(cond_ids.size() / 4);
+
+        // Phase 1: Text Encoding (Qwen3-VL-4B GGUF)
         std::vector<arcflux::bf16> txt_cond;
         {
             sycl::queue q_te = (cfg.te_igpu && arcflux::make_igpu_queue().has_value())
@@ -263,7 +287,7 @@ int main(int argc, char ** argv) {
                         te.vram_weights_bytes() / 1073741824.0,
                         std::chrono::duration<double>(t1 - t0).count(),
                         std::chrono::duration<double, std::milli>(t2 - t1).count());
-        }  // release TE VRAM for single-shot CLI headroom
+        }
 
         // Phase 2: FLUX.3 INT8-ConvRot DiT Denoising
         const int h_lat = cfg.height / 16;
@@ -292,10 +316,15 @@ int main(int argc, char ** argv) {
             auto t0 = std::chrono::steady_clock::now();
             arcflux::Flux3DiT dit(q_dit, cfg.dit);
             auto t1 = std::chrono::steady_clock::now();
-            latents = dit.denoise(noise.data(), img_ids.data(), n_img, txt_cond.data(), txt_ids.data(), n_txt, nullptr, nullptr, 0, schedule);
+            latents = dit.denoise(
+                noise.data(), img_ids.data(), n_img,
+                txt_cond.data(), txt_ids.data(), n_txt,
+                n_cond > 0 ? cond_tokens.data() : nullptr,
+                n_cond > 0 ? cond_ids.data() : nullptr,
+                n_cond, schedule);
             auto t2 = std::chrono::steady_clock::now();
-            std::printf("[3/4] FLUX.3 INT8 DiT (%dx%d, %d steps): load %.2fs, denoise %.2fs (%.1f ms/step)\n",
-                        cfg.width, cfg.height, cfg.steps,
+            std::printf("[3/4] FLUX.3 INT8 DiT (%dx%d, %d steps, %d cond): load %.2fs, denoise %.2fs (%.1f ms/step)\n",
+                        cfg.width, cfg.height, cfg.steps, n_cond,
                         std::chrono::duration<double>(t1 - t0).count(),
                         std::chrono::duration<double>(t2 - t1).count(),
                         std::chrono::duration<double, std::milli>(t2 - t1).count() / cfg.steps);

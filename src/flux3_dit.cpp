@@ -285,7 +285,9 @@ std::vector<float> Flux3DiT::denoise(
     const bf16 * cond_tokens_bf16,
     const float * cond_ids,
     int n_cond,
-    const std::vector<float> & schedule) {
+    const std::vector<float> & schedule,
+    const std::string & cond_cache_key,
+    bool * cond_cache_hit) {
     constexpr int HID = Flux3Config::HIDDEN;
     constexpr int CH = Flux3Config::LATENT_CHANNELS;
     const bool has_cond = (n_cond > 0 && cond_tokens_bf16 && cond_ids);
@@ -366,6 +368,23 @@ std::vector<float> Flux3DiT::denoise(
     bf16 * x_cond_ptr = d_h_joint + static_cast<size_t>(n_img) * HID;
     bf16 * x_txt_ptr  = d_h_joint + static_cast<size_t>(n_img + (has_cond ? n_cond : 0)) * HID;
 
+    // Tier-2 cache lookup for early cond_blocks_[0..4]
+    std::string full_cond_key;
+    const std::vector<std::vector<bf16>> * cached_cond_steps = nullptr;
+    std::vector<std::vector<bf16>> recording_cond_steps;
+    const bool use_cond_cache = has_cond && !cond_cache_key.empty();
+    if (cond_cache_hit) *cond_cache_hit = false;
+    if (use_cond_cache) {
+        full_cond_key = cond_cache_key + ":s" + std::to_string(n_steps);
+        if (auto it = cond_block_cache_.find(full_cond_key);
+            it != cond_block_cache_.end() && static_cast<int>(it->second.size()) == n_steps) {
+            cached_cond_steps = &it->second;
+            if (cond_cache_hit) *cond_cache_hit = true;
+        } else {
+            recording_cond_steps.resize(n_steps);
+        }
+    }
+
     for (int step = 0; step < n_steps; ++step) {
         const float t_cur = schedule[step];
         const float t_next = schedule[step + 1];
@@ -396,7 +415,14 @@ std::vector<float> Flux3DiT::denoise(
         // Initialize streams directly inside d_h_joint (zero concat copy needed before single_blocks!)
         f32_to_bf16(q_, d_img_f32, d_img_bf16, n_img * CH);
         bf16_gemm(q_, d_img_bf16, emb_in_img_, x_img_ptr, n_img, HID, CH);
-        if (has_cond) q_.memcpy(x_cond_ptr, d_cond_base, static_cast<size_t>(n_cond) * HID * sizeof(bf16));
+        if (has_cond) {
+            if (cached_cond_steps) {
+                q_.memcpy(x_cond_ptr, (*cached_cond_steps)[step].data(),
+                          static_cast<size_t>(n_cond) * HID * sizeof(bf16));
+            } else {
+                q_.memcpy(x_cond_ptr, d_cond_base, static_cast<size_t>(n_cond) * HID * sizeof(bf16));
+            }
+        }
         q_.memcpy(x_txt_ptr, d_txt_base, static_cast<size_t>(n_txt) * HID * sizeof(bf16));
 
         // 5 early modality-specific blocks
@@ -405,7 +431,7 @@ std::vector<float> Flux3DiT::denoise(
                       SegMod::single(d_e_img, n_img),
                       SegMod::single(d_e_img + HID, n_img),
                       SegMod::single(d_e_img + 2 * HID, n_img), n_img);
-            if (has_cond) {
+            if (has_cond && !cached_cond_steps) {
                 run_block(cond_blocks_[d], x_cond_ptr, d_freqs_cond,
                           SegMod::single(d_e_cond, n_cond),
                           SegMod::single(d_e_cond + HID, n_cond),
@@ -415,6 +441,12 @@ std::vector<float> Flux3DiT::denoise(
                       SegMod::single(d_e_txt, n_txt),
                       SegMod::single(d_e_txt + HID, n_txt),
                       SegMod::single(d_e_txt + 2 * HID, n_txt), n_txt);
+        }
+
+        if (use_cond_cache && !cached_cond_steps) {
+            auto & dst = recording_cond_steps[step];
+            dst.resize(static_cast<size_t>(n_cond) * HID);
+            q_.memcpy(dst.data(), x_cond_ptr, dst.size() * sizeof(bf16)).wait();
         }
 
         // 28 joint single_blocks (d_h_joint is already [image, image_cond?, txt]!)
@@ -436,6 +468,11 @@ std::vector<float> Flux3DiT::denoise(
 
         // Euler step in FP32
         euler_step_f32_bf16(q_, d_img_f32, d_vel_bf16, dt, n_img * CH);
+    }
+
+    if (use_cond_cache && !cached_cond_steps) {
+        if (cond_block_cache_.size() >= 4) cond_block_cache_.clear();
+        cond_block_cache_.emplace(full_cond_key, std::move(recording_cond_steps));
     }
 
     std::vector<float> result(static_cast<size_t>(n_img) * CH);

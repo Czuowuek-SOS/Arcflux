@@ -41,12 +41,29 @@ Configure default model paths and generation flags persistently (`~/.config/arcf
 ./build/arcflux --show-config
 ```
 
-Generate a `1024×1024` PNG end-to-end (Qwen3-VL-4B GGUF → FLUX.3 INT8-ConvRot DiT → BF16 VAE → PNG):
+Generate a `1024×1024` PNG end-to-end (Qwen3-VL-4B GGUF → FLUX.3 INT8-ConvRot DiT → BF16 VAE → PNG), optionally with reference images (`--ref`, repeatable) and inline terminal preview (`--preview`):
 
 ```sh
 ./build/arcflux \
   --prompt "A glowing futuristic cyberpunk street in Tokyo at dusk, wet asphalt reflecting neon cyan and amber signs, cinematic 35mm film photography" \
-  --seed 42 --out out.png
+  --seed 42 --out out.png --preview
+
+# Reference-guided edit (latents cached on disk in ~/.cache/arcflux/refs/):
+./build/arcflux --ref out.png --prompt "The same street covered in heavy winter snow at night" -o snow.png
+```
+
+Start the **resident HTTP server / background daemon** (keeps Qwen3-VL-4B + INT8 DiT + BF16 VAE Decoder & Encoder in 8.78 GiB VRAM, with 2-tier reference caching):
+
+```sh
+./build/arcflux --serve --host 127.0.0.1 --port 8188
+# Or as a background daemon:
+./build/arcflux --serve --daemon --port 8188 --pid-file /tmp/arcflux.pid --log-file /tmp/arcflux.log
+
+curl -s http://127.0.0.1:8188/health
+curl -s -X POST http://127.0.0.1:8188/v1/generate \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"A serene Japanese zen garden in autumn","width":1024,"height":1024,"steps":16,"seed":7}' \
+  -o zen.png
 ```
 
 Run the device/model probe and kernel verification suite:
@@ -75,7 +92,8 @@ Run the device/model probe and kernel verification suite:
 - [x] **Milestone 1 — Foundation & Core Kernels**: Multi-device Level Zero runtime (`B580` + `iGPU`), zero-copy `safetensors` + `GGUF` loaders, fused `FWHT-256 + INT8` quantization, `oneMKL` `INT8` GEMM, `QK-RMSNorm + 4D RoPE` verification.
 - [x] **Milestone 2 — FLUX.3 DiT**: `Flux3DiT` (5 early + 28 single blocks), fused SLM `SwiGLU+FWHT-256`, vectorized `int4 -> bf16x4` epilogue, oneDNN Xe2 XMX FlashAttention (+ custom SYCL XMX fallback), 16-step Euler loop, `cosine=0.99930` parity & faster than `torch.compile` PyTorch XPU.
 - [x] **Milestone 3 — Quantized Qwen3-VL-4B Text Encoder**: GGUF `Q8_0` / `Q6_K` / `Q4_K` / `F16` / `BF16` prefill engine (`src/qwen3_te.cpp`), 32-layer trim + host-mmap `token_embd` (3.20 GiB VRAM in `Q8_0`), 101 ms / 80 tokens on B580, **`cosine = 0.999998`** vs PyTorch BF16.
-- [x] **Milestone 4 — BF16 VAE, PNG Output & End-to-End CLI**: `Flux3VaeDecoder` (`0.09 GiB` VRAM, tiled `im2col` + `oneMKL` XMX `Conv2D`, `1.46 s` decode at `1024×1024`), zlib RGB PNG writer, and full `arcflux` CLI (`10.8 s` total compute for `1024×1024`, visually verified).
+- [x] **Milestone 4 — BF16 VAE, PNG Output & End-to-End CLI**: `Flux3VaeDecoder` (`0.09 GiB` VRAM, tiled `im2col` + `oneMKL` XMX `Conv2D`, `1.46 s` decode at `1024×1024`), zlib RGB PNG writer, persistent TOML config, inline terminal preview (Kitty/iTerm2/ANSI), and full `arcflux` CLI (`10.8 s` total compute for `1024×1024`, visually verified).
+- [x] **Milestone 5 — Reference Images, 2-Tier Cache & Resident HTTP Server/Daemon**: `Flux3VaeEncoder` (`0.06 GiB` VRAM), `--ref` multi-reference conditioning, Tier-1 RAM+disk latent cache (`~/.cache/arcflux/refs/`), Tier-2 `cond_blocks_[0..4]` feature cache in `Flux3DiT`, and `arcflux --serve [--daemon]` keeping all 4 models resident in `8.78 GiB` VRAM (`11.08 s` per `1024×1024` generation, OpenAI-compatible `/v1/images/generations` + raw PNG `/v1/generate`).
 
 ## Credits & Acknowledgments
 

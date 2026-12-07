@@ -157,6 +157,9 @@ bool load_config(const std::filesystem::path & path, Config & cfg, std::string *
             else if (key == "height") cfg.height = std::stoi(val);
             else if (key == "steps") cfg.steps = std::stoi(val);
             else if (key == "seed") cfg.seed = std::stoull(val);
+            else if (key == "ref_max_side") cfg.ref_max_side = std::stoi(val);
+            else if (key == "host") cfg.host = val;
+            else if (key == "port") cfg.port = std::stoi(val);
             else if (key == "te_igpu") {
                 bool b = false;
                 if (!parse_bool(val, b)) {
@@ -192,6 +195,9 @@ void apply_env_overrides(Config & cfg) {
     if (auto v = get_env_str("ARCFLUX_HEIGHT"); !v.empty()) cfg.height = std::stoi(v);
     if (auto v = get_env_str("ARCFLUX_STEPS"); !v.empty()) cfg.steps = std::stoi(v);
     if (auto v = get_env_str("ARCFLUX_SEED"); !v.empty()) cfg.seed = std::stoull(v);
+    if (auto v = get_env_str("ARCFLUX_REF_MAX_SIDE"); !v.empty()) cfg.ref_max_side = std::stoi(v);
+    if (auto v = get_env_str("ARCFLUX_HOST"); !v.empty()) cfg.host = v;
+    if (auto v = get_env_str("ARCFLUX_PORT"); !v.empty()) cfg.port = std::stoi(v);
     if (auto v = get_env_str("ARCFLUX_TE_IGPU"); !v.empty()) {
         bool b = false;
         if (parse_bool(v, b)) cfg.te_igpu = b;
@@ -231,8 +237,12 @@ bool save_config(const std::filesystem::path & path, const Config & cfg, std::st
         << "height = " << cfg.height << "\n"
         << "steps = " << cfg.steps << "\n"
         << "seed = " << cfg.seed << "\n"
+        << "ref_max_side = " << cfg.ref_max_side << "\n"
         << "te_igpu = " << (cfg.te_igpu ? "true" : "false") << "\n"
-        << "preview = " << (cfg.preview ? "true" : "false") << "\n";
+        << "preview = " << (cfg.preview ? "true" : "false") << "\n\n"
+        << "[server]\n"
+        << "host = " << quote_toml(cfg.host) << "\n"
+        << "port = " << cfg.port << "\n";
     return out.good();
 }
 
@@ -250,9 +260,13 @@ std::string format_config(const Config & cfg, const std::filesystem::path & path
        << "  width     = " << cfg.width << "\n"
        << "  height    = " << cfg.height << "\n"
        << "  steps     = " << cfg.steps << "\n"
-       << "  seed      = " << cfg.seed << "\n"
-       << "  te_igpu   = " << (cfg.te_igpu ? "true" : "false") << "\n"
-       << "  preview   = " << (cfg.preview ? "true" : "false") << "\n";
+       << "  seed         = " << cfg.seed << "\n"
+       << "  ref_max_side = " << cfg.ref_max_side << "\n"
+       << "  te_igpu      = " << (cfg.te_igpu ? "true" : "false") << "\n"
+       << "  preview      = " << (cfg.preview ? "true" : "false") << "\n\n"
+       << "[server]\n"
+       << "  host         = " << cfg.host << "\n"
+       << "  port         = " << cfg.port << "\n";
     return os.str();
 }
 
