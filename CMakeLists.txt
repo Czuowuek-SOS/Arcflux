@@ -29,6 +29,7 @@ add_library(arcflux_core STATIC
   src/kernels.cpp
   src/flux3_dit.cpp
   src/qwen3_te.cpp
+  src/vae.cpp
 )
 
 target_include_directories(arcflux_core PUBLIC src)
@@ -93,3 +94,7 @@ target_link_libraries(test-dit PRIVATE arcflux_core)
 
 add_executable(test-qwen3-te tests/test_qwen3_te.cpp)
 target_link_libraries(test-qwen3-te PRIVATE arcflux_core)
+
+find_package(ZLIB REQUIRED)
+add_executable(arcflux tools/arcflux_cli.cpp)
+target_link_libraries(arcflux PRIVATE arcflux_core ZLIB::ZLIB)

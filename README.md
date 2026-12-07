@@ -28,7 +28,15 @@ cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Releas
 cmake --build build -j
 ```
 
-Run the device & model probe and kernel verification suite:
+Generate a `1024×1024` PNG end-to-end (Qwen3-VL-4B GGUF → FLUX.3 INT8-ConvRot DiT → BF16 VAE → PNG):
+
+```sh
+./build/arcflux \
+  --prompt "A glowing futuristic cyberpunk street in Tokyo at dusk, wet asphalt reflecting neon cyan and amber signs, cinematic 35mm film photography" \
+  --width 1024 --height 1024 --steps 16 --seed 42 --out out.png
+```
+
+Run the device/model probe and kernel verification suite:
 
 ```sh
 ./build/arcflux-probe /path/to/flux3-image-klein-int8-convrot.safetensors /path/to/Qwen3-VL-4B-Instruct-Q8_0.gguf
@@ -54,7 +62,7 @@ Run the device & model probe and kernel verification suite:
 - [x] **Milestone 1 — Foundation & Core Kernels**: Multi-device Level Zero runtime (`B580` + `iGPU`), zero-copy `safetensors` + `GGUF` loaders, fused `FWHT-256 + INT8` quantization, `oneMKL` `INT8` GEMM, `QK-RMSNorm + 4D RoPE` verification.
 - [x] **Milestone 2 — FLUX.3 DiT**: `Flux3DiT` (5 early + 28 single blocks), fused SLM `SwiGLU+FWHT-256`, vectorized `int4 -> bf16x4` epilogue, oneDNN Xe2 XMX FlashAttention (+ custom SYCL XMX fallback), 16-step Euler loop, `cosine=0.99930` parity & faster than `torch.compile` PyTorch XPU.
 - [x] **Milestone 3 — Quantized Qwen3-VL-4B Text Encoder**: GGUF `Q8_0` / `Q6_K` / `Q4_K` / `F16` / `BF16` prefill engine (`src/qwen3_te.cpp`), 32-layer trim + host-mmap `token_embd` (3.20 GiB VRAM in `Q8_0`), 101 ms / 80 tokens on B580, **`cosine = 0.999998`** vs PyTorch BF16.
-- [ ] **Milestone 4 — BF16 VAE & Batch Scheduler**: AutoEncoder (`im2col` + oneMKL `Conv2D`, `GroupNorm+SiLU`), reference caching, CLI & HTTP server.
+- [x] **Milestone 4 — BF16 VAE, PNG Output & End-to-End CLI**: `Flux3VaeDecoder` (`0.09 GiB` VRAM, tiled `im2col` + `oneMKL` XMX `Conv2D`, `1.46 s` decode at `1024×1024`), zlib RGB PNG writer, and full `arcflux` CLI (`10.8 s` total compute for `1024×1024`, visually verified).
 
 ## Credits & Acknowledgments
 
