@@ -38,6 +38,7 @@ add_library(arcflux_core STATIC
   src/engine.cpp
   src/hf_download.cpp
   src/http_server.cpp
+  src/setup_wizard.cpp
   src/term_preview.cpp
 )
 

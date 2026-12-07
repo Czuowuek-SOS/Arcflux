@@ -8,6 +8,7 @@
 #include "png_write.h"
 #include "qwen3_te.h"
 #include "ref_cache.h"
+#include "setup_wizard.h"
 #include "term_preview.h"
 #include "vae.h"
 
@@ -29,6 +30,7 @@ void print_usage(const char * prog) {
     std::printf(
         "ArcFlux - Native SYCL/Level Zero FLUX.3 Image Klein engine for Intel Arc Battlemage\n\n"
         "Usage:\n"
+        "  %s --setup                        Interactive hardware-aware setup & model downloader\n"
         "  %s --prompt \"...\" [options]       Generate a single image (one-shot)\n"
         "  %s --serve [options]              Start resident HTTP server (models kept in VRAM)\n"
         "  %s --save-config [options]        Save default paths and flags persistently\n"
@@ -66,12 +68,13 @@ void print_usage(const char * prog) {
         "      --hf-tokenizer SPEC Download tokenizer.json (org/repo[:file])\n"
         "      --models-dir PATH   Override local Hugging Face download cache directory\n\n"
         "Configuration:\n"
+        "      --setup             Launch interactive setup wizard (hardware check + HF downloads)\n"
         "      --config PATH       Config file path (default: %s)\n"
         "      --save-config       Persist effective model paths and default flags to config\n"
         "      --show-config       Print effective configuration and exit\n"
         "  -h, --help              Show this help message\n\n"
         "Precedence: built-in defaults < config.toml < ARCFLUX_* env vars < CLI flags.\n",
-        prog, prog, prog, prog, cfg_path.c_str());
+        prog, prog, prog, prog, prog, cfg_path.c_str());
 }
 
 }  // namespace
@@ -104,6 +107,7 @@ int main(int argc, char ** argv) {
         std::vector<std::string> ref_paths;
         bool save_cfg = false;
         bool show_cfg = false;
+        bool setup_mode = false;
         bool serve_mode = false;
         bool daemon_mode = false;
         std::string pid_file;
@@ -124,6 +128,7 @@ int main(int argc, char ** argv) {
             else if (a == "--config") { (void)need("--config"); }
             else if (a == "--save-config") save_cfg = true;
             else if (a == "--show-config") show_cfg = true;
+            else if (a == "--setup" || a == "setup") setup_mode = true;
             else if (a == "--serve" || a == "serve") serve_mode = true;
             else if (a == "--daemon") daemon_mode = true;
             else if (a == "--host") cfg.host = need("--host");
@@ -157,6 +162,10 @@ int main(int argc, char ** argv) {
                 print_usage(argv[0]);
                 return 2;
             }
+        }
+
+        if (setup_mode) {
+            return arcflux::run_setup_wizard(config_path, cfg, models_dir);
         }
 
         if (!hf_te.empty()) cfg.te = arcflux::hf_resolve_and_download(hf_te, arcflux::HfFileKind::GGUF, models_dir);
@@ -194,7 +203,7 @@ int main(int argc, char ** argv) {
         auto require_path = [&](const std::string & val, const char * flag) {
             if (val.empty()) {
                 std::fprintf(stderr,
-                             "Error: %s is not configured. Pass %s PATH or persist it with --save-config.\n",
+                             "Error: %s is not configured. Run 'arcflux --setup' for interactive setup, or pass %s PATH.\n",
                              flag, flag);
                 return false;
             }

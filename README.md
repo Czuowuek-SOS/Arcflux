@@ -28,7 +28,15 @@ cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Releas
 cmake --build build -j
 ```
 
-Configure default model paths and generation flags persistently (`~/.config/arcflux/config.toml`), or pull GGUF/safetensors directly from Hugging Face (supports `$HF_TOKEN` and resumable downloads):
+### Quick Start (`--setup` Wizard)
+
+Run the interactive hardware-aware setup wizard — it detects your GPU VRAM / iGPU, discovers already-downloaded local models, recommends the best `Qwen3-VL-4B` quant (`Q6_K` / `Q8_0` / `Q4_K_M`), downloads missing models from Hugging Face, and writes `~/.config/arcflux/config.toml`:
+
+```sh
+./build/arcflux --setup
+```
+
+Or configure non-interactively in one command:
 
 ```sh
 # Pull FLUX.3 INT8-ConvRot DiT + Qwen3-VL-4B GGUF (Q6_K / Q8_0 / Q4_K_M) + tokenizer directly from Hugging Face and save to config:
