@@ -1,1 +1,48 @@
-# Arcflux
+# ArcFlux
+
+Native **C++20 / SYCL (Level Zero)** inference engine for **FLUX.3 Image Klein** on **Intel Arc Battlemage (Xe2 / B580)** GPUs.
+
+## Goals & Architecture
+
+ArcFlux is designed from the ground up to maximize **FLUX.3 Image Klein** throughput on 12 GB Intel Arc B580 cards without Python/PyTorch overhead:
+
+1. **Native Xe2 XMX `INT8-ConvRot` DiT (`flux3-image-klein-int8-convrot.safetensors`)**
+   - Fused **Fast Walsh-Hadamard Transform (`FWHT-256`) + `LayerNorm`/`AdaLN`/`SwiGLU` + dynamic row-wise `INT8` quantization** in a single SYCL kernel (eliminating the intermediate `H256` BF16 matmul and VRAM round-trip).
+   - Hardware XMX `INT8 x INT8 -> INT32` GEMMs via oneMKL SYCL BLAS with fused `[QKV; MLP_in]` projections (`[3072, 27648]`).
+   - Fused `QK-RMSNorm + 4D RoPE` and XMX FlashAttention.
+2. **Quantized Qwen3-VL-4B Text Encoder (`GGUF Q4_K / Q8_0` & `FP8 / BF16 safetensors`)**
+   - Prefill-only text encoder extracting hidden states from layers `(4, 8, 12, 16, 20, 24, 28, 32)`.
+   - Supports **asymmetric dual-device pipelining** on Intel Core Ultra + Arc B580 systems: discrete B580 (`level_zero:0`) holds `INT8 DiT + BF16 VAE` permanently in VRAM while the integrated GPU (`level_zero:1`) encodes prompt `N+1` in parallel.
+3. **Zero-Copy Model Loading**
+   - `mmap`-backed zero-copy `safetensors` loader (supporting `I8`, `U8`, `F8_E4M3`, `BF16`, `F16`, `F32`, `F64`) and GGUF loader for quantized Qwen3 text encoders.
+4. **Reference Latent & Feature Caching**
+   - Persistent in-memory reference image caching across batch generations.
+
+## Building
+
+Requires **Intel oneAPI** (`icpx`, `oneMKL`, `ocloc` for AOT compilation):
+
+```sh
+source /opt/intel/oneapi/setvars.sh --force
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DARCFLUX_AOT_TARGETS=bmg_g21
+cmake --build build -j
+```
+
+Run the device & model probe and kernel verification suite:
+
+```sh
+./build/arcflux-probe /path/to/flux3-image-klein-int8-convrot.safetensors /path/to/Qwen3-VL-4B-Instruct-Q8_0.gguf
+./build/test-kernels
+```
+
+## Roadmap
+
+- [x] **Milestone 1 — Foundation & Core Kernels**: Multi-device Level Zero runtime (`B580` + `iGPU`), zero-copy `safetensors` + `GGUF` loaders, fused `FWHT-256 + INT8` quantization, `oneMKL` `INT8` GEMM, `QK-RMSNorm + 4D RoPE` verification.
+- [ ] **Milestone 2 — FLUX.3 DiT**: `FastConvRotBlock` (5 early + 28 single blocks), XMX bidirectional FlashAttention, 16-step Euler flow-map loop, numerical parity check vs `flux3_xpu_opt.py`.
+- [ ] **Milestone 3 — Quantized Qwen3-VL-4B Text Encoder**: GGUF `Q8_0` / `Q4_K` prefill engine (with optional `iGPU` async pipeline).
+- [ ] **Milestone 4 — BF16 VAE & Batch Scheduler**: AutoEncoder (`im2col` + oneMKL `Conv2D`, `GroupNorm+SiLU`), reference caching, CLI & HTTP server.
+
+## Credits & Acknowledgments
+
+- **[ArcAngel](https://github.com/itstxl/arcangel)** by **[itstxl](https://github.com/itstxl)** — huge credit for the pioneering Intel Arc Battlemage (Xe2) SYCL / Level Zero engine design, `device.cpp` / `gguf_file.cpp` / `quant.h` foundations, oneMKL integration, and Xe2 XMX optimization patterns that directly inspired and accelerated ArcFlux.
+- **`safetensors.cpp`** — zero-dependency `JSONParser.hpp` and `mmap` safetensors parsing patterns adapted for zero-copy GPU weight loading.
