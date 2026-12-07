@@ -31,13 +31,13 @@ cmake --build build -j
 Configure default model paths and generation flags persistently (`~/.config/arcflux/config.toml`), or pull GGUF/safetensors directly from Hugging Face (supports `$HF_TOKEN` and resumable downloads):
 
 ```sh
-# Pull Qwen3-VL-4B GGUF (Q6_K / Q8_0 / Q4_K_M) + tokenizer directly from Hugging Face and save to config:
+# Pull FLUX.3 INT8-ConvRot DiT + Qwen3-VL-4B GGUF (Q6_K / Q8_0 / Q4_K_M) + tokenizer directly from Hugging Face and save to config:
 ./build/arcflux --save-config \
+  --hf-dit mosche-brain/FLUX.3-image-klein-int8-convrot \
   --hf-te unsloth/Qwen3-VL-4B-Instruct-GGUF:Q6_K \
   --hf-tokenizer Qwen/Qwen3-VL-4B-Instruct:tokenizer.json \
-  --dit /path/to/flux3-image-klein-int8-convrot.safetensors \
   --vae /path/to/ae.safetensors \
-  --width 1024 --height 1024 --steps 16
+  --width 1024 --height 1024 --steps 16 --preview
 
 ./build/arcflux --show-config
 ```
