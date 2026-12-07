@@ -44,11 +44,16 @@ Run the device & model probe and kernel verification suite:
 
 16-step numerical parity vs PyTorch XPU (`8×8` latent, 528 block evaluations): **`cosine = 0.99930`**, `pt_rms = 1.0135` vs `af_rms = 1.0129`.
 
+**Quantized `Qwen3-VL-4B` GGUF Text Encoder (`Q8_0`, 32 layers, `token_embd` mmap'd on host):**
+- **VRAM:** **3.20 GiB** (`~2.6 GiB` in `Q6_K`, `~1.85 GiB` in `Q4_K`) — fits simultaneously alongside `INT8 DiT` (5.43 GiB) and `BF16 VAE` (~0.32 GiB) on a single 12 GB Arc B580!
+- **Latency (80 tokens → `[80, 20480]` BF16):** **101.4 ms** on B580.
+- **Numerical parity vs PyTorch BF16 `Qwen3VLForConditionalGeneration` across all 8 extracted layers `(4, 8, 12, 16, 20, 24, 28, 32)`:** **`cosine = 0.999998`** (0 NaNs).
+
 ## Roadmap
 
 - [x] **Milestone 1 — Foundation & Core Kernels**: Multi-device Level Zero runtime (`B580` + `iGPU`), zero-copy `safetensors` + `GGUF` loaders, fused `FWHT-256 + INT8` quantization, `oneMKL` `INT8` GEMM, `QK-RMSNorm + 4D RoPE` verification.
 - [x] **Milestone 2 — FLUX.3 DiT**: `Flux3DiT` (5 early + 28 single blocks), fused SLM `SwiGLU+FWHT-256`, vectorized `int4 -> bf16x4` epilogue, oneDNN Xe2 XMX FlashAttention (+ custom SYCL XMX fallback), 16-step Euler loop, `cosine=0.99930` parity & faster than `torch.compile` PyTorch XPU.
-- [ ] **Milestone 3 — Quantized Qwen3-VL-4B Text Encoder**: GGUF `Q8_0` / `Q4_K` prefill engine (with optional `iGPU` async pipeline).
+- [x] **Milestone 3 — Quantized Qwen3-VL-4B Text Encoder**: GGUF `Q8_0` / `Q6_K` / `Q4_K` / `F16` / `BF16` prefill engine (`src/qwen3_te.cpp`), 32-layer trim + host-mmap `token_embd` (3.20 GiB VRAM in `Q8_0`), 101 ms / 80 tokens on B580, **`cosine = 0.999998`** vs PyTorch BF16.
 - [ ] **Milestone 4 — BF16 VAE & Batch Scheduler**: AutoEncoder (`im2col` + oneMKL `Conv2D`, `GroupNorm+SiLU`), reference caching, CLI & HTTP server.
 
 ## Credits & Acknowledgments

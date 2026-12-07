@@ -28,6 +28,7 @@ add_library(arcflux_core STATIC
   src/gguf_file.cpp
   src/kernels.cpp
   src/flux3_dit.cpp
+  src/qwen3_te.cpp
 )
 
 target_include_directories(arcflux_core PUBLIC src)
@@ -89,3 +90,6 @@ target_link_libraries(test-kernels PRIVATE arcflux_core)
 
 add_executable(test-dit tests/test_dit.cpp)
 target_link_libraries(test-dit PRIVATE arcflux_core)
+
+add_executable(test-qwen3-te tests/test_qwen3_te.cpp)
+target_link_libraries(test-qwen3-te PRIVATE arcflux_core)
