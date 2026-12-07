@@ -3,6 +3,7 @@
 #include "device.h"
 #include "engine.h"
 #include "flux3_dit.h"
+#include "hf_download.h"
 #include "http_server.h"
 #include "png_write.h"
 #include "qwen3_te.h"
@@ -58,6 +59,12 @@ void print_usage(const char * prog) {
         "      --vae PATH          AutoEncoder ae.safetensors path\n"
         "      --tokenizer PATH    Path to tokenizer.json or model directory\n"
         "      --python PATH       Python executable for tokenizer helper (default: auto)\n\n"
+        "Hugging Face downloads (auto-cached in ~/.cache/arcflux/models, supports $HF_TOKEN):\n"
+        "      --hf-te SPEC        Download GGUF text encoder (e.g. unsloth/Qwen3-VL-4B-Instruct-GGUF:Q6_K)\n"
+        "      --hf-dit SPEC       Download DiT safetensors (org/repo[:file])\n"
+        "      --hf-vae SPEC       Download VAE safetensors (org/repo[:file])\n"
+        "      --hf-tokenizer SPEC Download tokenizer.json (org/repo[:file])\n"
+        "      --models-dir PATH   Override local Hugging Face download cache directory\n\n"
         "Configuration:\n"
         "      --config PATH       Config file path (default: %s)\n"
         "      --save-config       Persist effective model paths and default flags to config\n"
@@ -101,6 +108,11 @@ int main(int argc, char ** argv) {
         bool daemon_mode = false;
         std::string pid_file;
         std::string log_file;
+        std::string hf_te;
+        std::string hf_dit;
+        std::string hf_vae;
+        std::string hf_tok;
+        std::filesystem::path models_dir = arcflux::default_models_dir();
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -131,6 +143,11 @@ int main(int argc, char ** argv) {
             else if (a == "--vae") cfg.vae = need("--vae");
             else if (a == "--tokenizer") cfg.tokenizer = need("--tokenizer");
             else if (a == "--python") cfg.python = need("--python");
+            else if (a == "--hf-te") hf_te = need("--hf-te");
+            else if (a == "--hf-dit") hf_dit = need("--hf-dit");
+            else if (a == "--hf-vae") hf_vae = need("--hf-vae");
+            else if (a == "--hf-tokenizer") hf_tok = need("--hf-tokenizer");
+            else if (a == "--models-dir") models_dir = need("--models-dir");
             else if (a == "--te-igpu") cfg.te_igpu = true;
             else if (a == "--no-te-igpu") cfg.te_igpu = false;
             else if (a == "--preview") cfg.preview = true;
@@ -141,6 +158,11 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
+
+        if (!hf_te.empty()) cfg.te = arcflux::hf_resolve_and_download(hf_te, arcflux::HfFileKind::GGUF, models_dir);
+        if (!hf_dit.empty()) cfg.dit = arcflux::hf_resolve_and_download(hf_dit, arcflux::HfFileKind::Safetensors, models_dir);
+        if (!hf_vae.empty()) cfg.vae = arcflux::hf_resolve_and_download(hf_vae, arcflux::HfFileKind::Safetensors, models_dir);
+        if (!hf_tok.empty()) cfg.tokenizer = arcflux::hf_resolve_and_download(hf_tok, arcflux::HfFileKind::Tokenizer, models_dir);
 
         if (cfg.width % 16 != 0 || cfg.height % 16 != 0 || cfg.width < 64 || cfg.height < 64) {
             std::fprintf(stderr, "Error: width and height must be multiples of 16 (>= 64).\n");

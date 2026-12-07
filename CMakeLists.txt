@@ -36,6 +36,7 @@ add_library(arcflux_core STATIC
   src/img_io.cpp
   src/ref_cache.cpp
   src/engine.cpp
+  src/hf_download.cpp
   src/http_server.cpp
   src/term_preview.cpp
 )
