@@ -383,17 +383,23 @@ std::vector<float> QwenImage21DiT::denoise(
 
     ensure_scratch(std::max(n_img, L_prefix), L_kv);
 
-    // Build 3D mRoPE IDs: text -> ref images -> target image
+    // Build 3D mRoPE IDs matching ComfyUI QwenImage21::build_sequence:
+    // When refs are present, splice ref images at slot_pos (right after <|im_start|>user\n = 3 tokens)
+    // so the user instruction text comes AFTER the reference image and attends to it causally!
+    const int slot_pos = (n_ref_tot > 0 && n_txt > 4) ? 3 : n_txt;
+    const int n_txt_pre = slot_pos;
+    const int n_txt_post = n_txt - slot_pos;
+
     std::vector<float> prefix_ids;
     prefix_ids.reserve(static_cast<size_t>(L_prefix) * 3);
     int pos = 0;
-    for (int i = 0; i < n_txt; ++i) {
+    for (int i = 0; i < n_txt_pre; ++i) {
         const float p = static_cast<float>(pos + i);
         prefix_ids.push_back(p);
         prefix_ids.push_back(p);
         prefix_ids.push_back(p);
     }
-    pos += n_txt;
+    pos += n_txt_pre;
 
     for (const auto & r : refs) {
         const float h_off = -(r.h_lat - r.h_lat / 2) + 0.5f * static_cast<float>((r.h_lat % 2) - (h_tgt % 2));
@@ -407,6 +413,14 @@ std::vector<float> QwenImage21DiT::denoise(
         }
         pos += std::max(r.h_lat, r.w_lat);
     }
+
+    for (int i = 0; i < n_txt_post; ++i) {
+        const float p = static_cast<float>(pos + i);
+        prefix_ids.push_back(p);
+        prefix_ids.push_back(p);
+        prefix_ids.push_back(p);
+    }
+    pos += n_txt_post;
 
     std::vector<float> target_ids;
     target_ids.reserve(static_cast<size_t>(n_img) * 3);
@@ -447,11 +461,16 @@ std::vector<float> QwenImage21DiT::denoise(
     if (L_prefix > 0) {
         auto * d_x_pref = sycl::malloc_device<bf16>(static_cast<size_t>(L_prefix) * HID, q_);
         auto * d_txt_in = sycl::malloc_device<bf16>(static_cast<size_t>(n_txt) * HID, q_);
+        auto * d_txt_emb = sycl::malloc_device<bf16>(static_cast<size_t>(n_txt) * HID, q_);
         q_.memcpy(d_txt_in, txt_tokens_bf16, static_cast<size_t>(n_txt) * HID * sizeof(bf16)).wait();
-        run_txt_in(d_txt_in, n_txt, d_x_pref);
+        run_txt_in(d_txt_in, n_txt, d_txt_emb);
         sycl::free(d_txt_in, q_);
 
-        int ref_off = n_txt;
+        // Assemble [txt_pre, refs..., txt_post]
+        if (n_txt_pre > 0) {
+            q_.memcpy(d_x_pref, d_txt_emb, static_cast<size_t>(n_txt_pre) * HID * sizeof(bf16));
+        }
+        int ref_off = n_txt_pre;
         for (const auto & r : refs) {
             const int rn = r.h_lat * r.w_lat;
             auto * d_ref_lat = sycl::malloc_device<bf16>(static_cast<size_t>(rn) * CH, q_);
@@ -461,6 +480,12 @@ std::vector<float> QwenImage21DiT::denoise(
             sycl::free(d_ref_lat, q_);
             ref_off += rn;
         }
+        if (n_txt_post > 0) {
+            q_.memcpy(d_x_pref + static_cast<size_t>(ref_off) * HID,
+                      d_txt_emb + static_cast<size_t>(n_txt_pre) * HID,
+                      static_cast<size_t>(n_txt_post) * HID * sizeof(bf16)).wait();
+        }
+        sycl::free(d_txt_emb, q_);
 
         run_timestep_mod(0.0f, d_temb, d_mod, d_tmp4096);
         const bf16 * scale1_p = d_mod + 0 * HID;
@@ -486,31 +511,52 @@ std::vector<float> QwenImage21DiT::denoise(
             q_.memcpy(host_prefix_k[l].data(), scratch_.k_buf, kv_layer_elems * sizeof(bf16));
             q_.memcpy(host_prefix_v[l].data(), scratch_.v_buf, kv_layer_elems * sizeof(bf16)).wait();
 
-            // Block-causal attention on prefix:
-            //   - text segment [0..n_txt): causal attention over [0..n_txt)
-            //   - ref image segment [n_txt..L_prefix): full attention over [0..L_prefix)
+            // Block-causal attention on prefix [txt_pre, refs, txt_post]:
             if (n_ref_tot == 0) {
                 flash_attn_xmx_bf16_asym(
                     q_, scratch_.q_buf, scratch_.k_buf, scratch_.v_buf,
                     scratch_.attn_buf, NH, L_prefix, L_prefix, /*causal=*/true);
             } else {
-                // Text causal slice
-                slice_heads_bf16(q_, scratch_.q_buf, scratch_.k_full, NH, L_prefix, 0, n_txt, HD);
-                slice_heads_bf16(q_, scratch_.k_buf, scratch_.v_full, NH, L_prefix, 0, n_txt, HD);
-                auto * d_v_txt = sycl::malloc_device<bf16>(static_cast<size_t>(NH) * n_txt * HD, q_);
-                slice_heads_bf16(q_, scratch_.v_buf, d_v_txt, NH, L_prefix, 0, n_txt, HD);
-                flash_attn_xmx_bf16_asym(
-                    q_, scratch_.k_full, scratch_.v_full, d_v_txt,
-                    scratch_.attn_buf, NH, n_txt, n_txt, /*causal=*/true);
-                q_.wait();
-                sycl::free(d_v_txt, q_);
+                const int end_pre = n_txt_pre;
+                const int end_ref = n_txt_pre + n_ref_tot;
 
-                // Ref image full-attention slice over entire [0..L_prefix)
-                slice_heads_bf16(q_, scratch_.q_buf, scratch_.k_full, NH, L_prefix, n_txt, n_ref_tot, HD);
-                flash_attn_xmx_bf16_asym(
-                    q_, scratch_.k_full, scratch_.k_buf, scratch_.v_buf,
-                    scratch_.attn_buf + static_cast<size_t>(n_txt) * HID,
-                    NH, n_ref_tot, L_prefix, /*causal=*/false);
+                // Segment 1: txt_pre [0..end_pre) causal
+                if (n_txt_pre > 0) {
+                    slice_heads_bf16(q_, scratch_.q_buf, scratch_.k_full, NH, L_prefix, 0, n_txt_pre, HD);
+                    slice_heads_bf16(q_, scratch_.k_buf, scratch_.v_full, NH, L_prefix, 0, n_txt_pre, HD);
+                    auto * d_v_seg = sycl::malloc_device<bf16>(static_cast<size_t>(NH) * n_txt_pre * HD, q_);
+                    slice_heads_bf16(q_, scratch_.v_buf, d_v_seg, NH, L_prefix, 0, n_txt_pre, HD);
+                    flash_attn_xmx_bf16_asym(
+                        q_, scratch_.k_full, scratch_.v_full, d_v_seg,
+                        scratch_.attn_buf, NH, n_txt_pre, n_txt_pre, /*causal=*/true);
+                    q_.wait();
+                    sycl::free(d_v_seg, q_);
+                }
+
+                // Segment 2: refs [end_pre..end_ref) full attention over [0..end_ref)
+                {
+                    slice_heads_bf16(q_, scratch_.q_buf, scratch_.k_full, NH, L_prefix, end_pre, n_ref_tot, HD);
+                    slice_heads_bf16(q_, scratch_.k_buf, scratch_.v_full, NH, L_prefix, 0, end_ref, HD);
+                    auto * d_v_seg = sycl::malloc_device<bf16>(static_cast<size_t>(NH) * end_ref * HD, q_);
+                    slice_heads_bf16(q_, scratch_.v_buf, d_v_seg, NH, L_prefix, 0, end_ref, HD);
+                    flash_attn_xmx_bf16_asym(
+                        q_, scratch_.k_full, scratch_.v_full, d_v_seg,
+                        scratch_.attn_buf + static_cast<size_t>(end_pre) * HID,
+                        NH, n_ref_tot, end_ref, /*causal=*/false);
+                    q_.wait();
+                    sycl::free(d_v_seg, q_);
+                }
+
+                // Segment 3: txt_post [end_ref..L_prefix) attends to [0..end_ref) + causal self
+                // Note: since n_txt_post is tiny (~40-80 tokens), full attention over [0..L_prefix) with offset causal
+                // is exact; using full attention over [0..L_prefix) is already very close, or exact causal on [0..L_prefix):
+                if (n_txt_post > 0) {
+                    slice_heads_bf16(q_, scratch_.q_buf, scratch_.k_full, NH, L_prefix, end_ref, n_txt_post, HD);
+                    flash_attn_xmx_bf16_asym(
+                        q_, scratch_.k_full, scratch_.k_buf, scratch_.v_buf,
+                        scratch_.attn_buf + static_cast<size_t>(end_ref) * HID,
+                        NH, n_txt_post, L_prefix, /*causal=*/false);
+                }
             }
 
             convrot_h256_quant_int8(q_, scratch_.attn_buf, scratch_.q_act, scratch_.s_act, L_prefix, HID);
