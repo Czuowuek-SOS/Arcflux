@@ -5,6 +5,8 @@
 #include "qwen_image21_dit.h"
 #include "qwen_image21_vae.h"
 
+#include <stb/stb_image.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +77,7 @@ int main(int argc, char ** argv) {
         std::string te_path  = "/mnt/testowy/Models/Qwen-Image-2.1/text_encoders/Qwen3-VL-8B-Instruct-Q6_K.gguf";
         std::string vae_path = "/mnt/testowy/Models/Qwen-Image-2.1/vae/qwen_image_2.1_vae_bf16.safetensors";
         std::string tok_path = "/mnt/testowy/Models/Qwen-Image-2.1/text_encoders/tokenizer.json";
+        std::vector<std::string> ref_paths;
         int width = 1024;
         int height = 1024;
         int steps = 8;
@@ -93,6 +96,7 @@ int main(int argc, char ** argv) {
             else if (a == "-H" || a == "--height") height = std::stoi(need("--height"));
             else if (a == "-s" || a == "--steps") steps = std::stoi(need("--steps"));
             else if (a == "--seed") seed = std::stoull(need("--seed"));
+            else if (a == "-r" || a == "--ref") ref_paths.push_back(need("--ref"));
             else if (a == "--te-igpu") te_igpu = true;
         }
 
@@ -140,13 +144,35 @@ int main(int argc, char ** argv) {
         std::vector<float> noise(static_cast<size_t>(n_img) * 64);
         for (auto & v : noise) v = nd(rng);
 
+        std::vector<std::vector<arcflux::bf16>> ref_lat_storage;
+        std::vector<arcflux::RefImage> refs;
+        if (!ref_paths.empty()) {
+            auto t0 = std::chrono::steady_clock::now();
+            arcflux::QwenImage21VaeEncoder enc(q_dit, vae_path);
+            auto t1 = std::chrono::steady_clock::now();
+            for (const auto & rp : ref_paths) {
+                int rw = 0, rh = 0, rc = 0;
+                uint8_t * raw = stbi_load(rp.c_str(), &rw, &rh, &rc, 4);
+                if (!raw) throw std::runtime_error("Failed to load RGBA ref image: " + rp);
+                std::vector<uint8_t> rgba(raw, raw + static_cast<size_t>(rw) * rh * 4);
+                stbi_image_free(raw);
+                ref_lat_storage.push_back(enc.encode_rgba_to_latents(rgba.data(), rh, rw));
+                refs.push_back({ref_lat_storage.back().data(), rh / 16, rw / 16});
+            }
+            auto t2 = std::chrono::steady_clock::now();
+            std::printf("[Ref] Encoded %zu RGBA ref(s) via QwenImage21VaeEncoder (%.2f GiB): load %.2fs, encode %.1f ms\n",
+                        refs.size(), enc.vram_weights_bytes() / 1073741824.0,
+                        std::chrono::duration<double>(t1 - t0).count(),
+                        std::chrono::duration<double, std::milli>(t2 - t1).count());
+        }
+
         auto schedule = arcflux::make_qwen21_schedule(steps, 0.69f);
         std::vector<float> latents;
         {
             auto t0 = std::chrono::steady_clock::now();
             arcflux::QwenImage21DiT dit(q_dit, dit_path);
             auto t1 = std::chrono::steady_clock::now();
-            latents = dit.denoise(txt_cond.data(), n_txt, {}, h_lat, w_lat, noise.data(), schedule);
+            latents = dit.denoise(txt_cond.data(), n_txt, refs, h_lat, w_lat, noise.data(), schedule);
             auto t2 = std::chrono::steady_clock::now();
             std::printf("[3/4] Qwen-Image-2.1 Turbo INT8 DiT (%.2f GiB, %dx%d, %d steps): load %.2fs, denoise %.2fs (%.1f ms/step)\n",
                         dit.vram_weights_bytes() / 1073741824.0, width, height, steps,

@@ -104,4 +104,71 @@ private:
     HeadW head_;
 };
 
+class QwenImage21VaeEncoder {
+public:
+    QwenImage21VaeEncoder(sycl::queue & q, const std::string & vae_safetensors_path);
+    ~QwenImage21VaeEncoder();
+    QwenImage21VaeEncoder(const QwenImage21VaeEncoder &) = delete;
+    QwenImage21VaeEncoder & operator=(const QwenImage21VaeEncoder &) = delete;
+
+    // Encode RGBA uint8 [H * W * 4] (H, W multiples of 16) -> normalized latents [(H/16)*(W/16)*64] bf16.
+    std::vector<bf16> encode_rgba_to_latents(const uint8_t * rgba, int H, int W);
+
+    size_t vram_weights_bytes() const { return weight_bytes_; }
+
+private:
+    struct ConvW {
+        bf16 * w = nullptr;
+        bf16 * b = nullptr;
+        int c_out = 0;
+        int c_in = 0;
+        int k = 1;
+    };
+    struct NormW {
+        bf16 * gamma = nullptr;
+        int c = 0;
+    };
+    struct ResBlockW {
+        NormW norm1, norm2;
+        ConvW conv1, conv2;
+        bool has_shortcut = false;
+        ConvW shortcut;
+    };
+    struct MidAttnW {
+        NormW norm;
+        ConvW qkv;
+        ConvW proj_out;
+    };
+    struct DownStageW {
+        ResBlockW blocks[2];
+        bool has_downsample = false;
+        ConvW downsample_conv;
+        int factor_t = 1;
+        int factor_s = 1;
+    };
+    struct HeadW {
+        NormW norm;
+        ConvW conv;
+    };
+
+    void conv2d_nhwc(const ConvW & cw, const bf16 * in, bf16 * out, int H, int W, bf16 * im2col_buf, int max_strip_rows);
+    void downsample_conv_nhwc(const ConvW & cw, const bf16 * in, bf16 * out, int H_in, int W_in, bf16 * im2col_buf, int max_strip_rows);
+    void run_resblock(const ResBlockW & rb, const bf16 * in, bf16 * out, bf16 * tmp, int H, int W, bf16 * im2col_buf, int max_strip_rows);
+    void run_mid_attn(const bf16 * in, bf16 * out, bf16 * tmp, int H, int W);
+
+    sycl::queue & q_;
+    size_t weight_bytes_ = 0;
+    std::vector<void *> owned_ptrs_;
+    float latents_mean_[64];
+    float latents_std_[64];
+
+    ConvW conv_in_;     // encoder.conv1 (4 -> 96)
+    DownStageW down_[5];
+    ResBlockW mid_b0_;
+    MidAttnW mid_attn_;
+    ResBlockW mid_b2_;
+    HeadW head_;        // encoder.head (768 -> 128)
+    ConvW quant_conv_;  // conv1 (128 -> 128)
+};
+
 }  // namespace arcflux

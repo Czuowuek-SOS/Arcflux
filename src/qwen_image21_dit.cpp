@@ -111,6 +111,24 @@ void concat_kv_per_head_bf16(
     });
 }
 
+// Slice [H, L_total, D] -> [H, L_slice, D] starting at seq offset l0.
+void slice_heads_bf16(
+    sycl::queue & q, const bf16 * in, bf16 * out,
+    int H, int L_total, int l0, int L_slice, int D) {
+    const size_t total = static_cast<size_t>(H) * L_slice * D;
+    constexpr size_t WG = 256;
+    const size_t gs = ((total + WG - 1) / WG) * WG;
+    q.parallel_for(sycl::nd_range<1>(gs, WG), [=](sycl::nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const int d = static_cast<int>(idx % D);
+        const size_t hl = idx / D;
+        const int h = static_cast<int>(hl / L_slice);
+        const int l = static_cast<int>(hl % L_slice);
+        out[idx] = in[(static_cast<size_t>(h) * L_total + (l0 + l)) * D + d];
+    });
+}
+
 }  // namespace
 
 std::vector<float> compute_rope_embed_3d_fp32(const float * ids, int L) {
@@ -468,10 +486,32 @@ std::vector<float> QwenImage21DiT::denoise(
             q_.memcpy(host_prefix_k[l].data(), scratch_.k_buf, kv_layer_elems * sizeof(bf16));
             q_.memcpy(host_prefix_v[l].data(), scratch_.v_buf, kv_layer_elems * sizeof(bf16)).wait();
 
-            // Causal attention on text prefix (and full up to segment end if refs present)
-            flash_attn_xmx_bf16_asym(
-                q_, scratch_.q_buf, scratch_.k_buf, scratch_.v_buf,
-                scratch_.attn_buf, NH, L_prefix, L_prefix, /*causal=*/(n_ref_tot == 0));
+            // Block-causal attention on prefix:
+            //   - text segment [0..n_txt): causal attention over [0..n_txt)
+            //   - ref image segment [n_txt..L_prefix): full attention over [0..L_prefix)
+            if (n_ref_tot == 0) {
+                flash_attn_xmx_bf16_asym(
+                    q_, scratch_.q_buf, scratch_.k_buf, scratch_.v_buf,
+                    scratch_.attn_buf, NH, L_prefix, L_prefix, /*causal=*/true);
+            } else {
+                // Text causal slice
+                slice_heads_bf16(q_, scratch_.q_buf, scratch_.k_full, NH, L_prefix, 0, n_txt, HD);
+                slice_heads_bf16(q_, scratch_.k_buf, scratch_.v_full, NH, L_prefix, 0, n_txt, HD);
+                auto * d_v_txt = sycl::malloc_device<bf16>(static_cast<size_t>(NH) * n_txt * HD, q_);
+                slice_heads_bf16(q_, scratch_.v_buf, d_v_txt, NH, L_prefix, 0, n_txt, HD);
+                flash_attn_xmx_bf16_asym(
+                    q_, scratch_.k_full, scratch_.v_full, d_v_txt,
+                    scratch_.attn_buf, NH, n_txt, n_txt, /*causal=*/true);
+                q_.wait();
+                sycl::free(d_v_txt, q_);
+
+                // Ref image full-attention slice over entire [0..L_prefix)
+                slice_heads_bf16(q_, scratch_.q_buf, scratch_.k_full, NH, L_prefix, n_txt, n_ref_tot, HD);
+                flash_attn_xmx_bf16_asym(
+                    q_, scratch_.k_full, scratch_.k_buf, scratch_.v_buf,
+                    scratch_.attn_buf + static_cast<size_t>(n_txt) * HID,
+                    NH, n_ref_tot, L_prefix, /*causal=*/false);
+            }
 
             convrot_h256_quant_int8(q_, scratch_.attn_buf, scratch_.q_act, scratch_.s_act, L_prefix, HID);
             int8_gemm_scale_bf16(

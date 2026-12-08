@@ -197,6 +197,74 @@ void split_qkv_nhwc_q21(sycl::queue & q, const bf16 * qkv, bf16 * q_out, bf16 * 
     });
 }
 
+void im2col_3x3_stride2_q21(
+    sycl::queue & q, const bf16 * in, bf16 * col,
+    int H_in, int W_in, int C_in, int oy0, int strip_h) {
+    const int W_out = W_in / 2;
+    const int K = C_in * 9;
+    const size_t total = static_cast<size_t>(strip_h) * W_out * K;
+    constexpr size_t WG = 256;
+    const size_t gs = ((total + WG - 1) / WG) * WG;
+    q.parallel_for(sycl::nd_range<1>(gs, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const int k_idx = static_cast<int>(idx % K);
+        const size_t pix = idx / K;
+        const int sy = static_cast<int>(pix / W_out);
+        const int ox = static_cast<int>(pix % W_out);
+        const int oy = oy0 + sy;
+
+        const int c = k_idx / 9;
+        const int kk = k_idx % 9;
+        const int iy = oy * 2 + (kk / 3);
+        const int ix = ox * 2 + (kk % 3);
+        if (iy < H_in && ix < W_in) {
+            col[idx] = in[(static_cast<size_t>(iy) * W_in + ix) * C_in + c];
+        } else {
+            col[idx] = bf16(0.0f);
+        }
+    });
+}
+
+// AvgDown3D residual shortcut for T=1: out += AvgDown3D(in).
+void avg_down3d_add_nhwc(
+    sycl::queue & q, const bf16 * in, bf16 * out,
+    int H_in, int W_in, int C_in, int C_out, int factor_t, int factor_s) {
+    const int H_out = H_in / factor_s;
+    const int W_out = W_in / factor_s;
+    const int factor = factor_t * factor_s * factor_s;
+    const int group_size = (C_in * factor) / C_out;
+    const int active_st = factor_t - 1;
+    const size_t total = static_cast<size_t>(H_out) * W_out * C_out;
+    constexpr size_t WG = 256;
+    const size_t gs = ((total + WG - 1) / WG) * WG;
+    q.parallel_for(sycl::nd_range<1>(gs, WG), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        const int c_out = static_cast<int>(i % C_out);
+        const size_t pix = i / C_out;
+        const int oy = static_cast<int>(pix / W_out);
+        const int ox = static_cast<int>(pix % W_out);
+
+        float sum = 0.0f;
+        for (int g = 0; g < group_size; ++g) {
+            const int flat = c_out * group_size + g;
+            const int c_in = flat / factor;
+            const int rem = flat % factor;
+            const int st = rem / (factor_s * factor_s);
+            if (st == active_st) {
+                const int srem = rem % (factor_s * factor_s);
+                const int sy = srem / factor_s;
+                const int sx = srem % factor_s;
+                const int iy = oy * factor_s + sy;
+                const int ix = ox * factor_s + sx;
+                sum += static_cast<float>(in[(static_cast<size_t>(iy) * W_in + ix) * C_in + c_in]);
+            }
+        }
+        out[i] = static_cast<bf16>(static_cast<float>(out[i]) + sum / static_cast<float>(group_size));
+    });
+}
+
 }  // namespace
 
 QwenImage21VaeDecoder::QwenImage21VaeDecoder(sycl::queue & q, const std::string & vae_safetensors_path)
@@ -488,6 +556,288 @@ std::vector<uint8_t> QwenImage21VaeDecoder::decode_to_rgba(const float * latents
         rgba[i] = static_cast<uint8_t>(std::clamp(std::lround(v), 0L, 255L));
     }
     return rgba;
+}
+
+// ============================================================================
+// QwenImage21VaeEncoder (BF16 NHWC RGBA -> 64-ch normalized latents)
+// ============================================================================
+
+QwenImage21VaeEncoder::QwenImage21VaeEncoder(sycl::queue & q, const std::string & vae_safetensors_path)
+    : q_(q) {
+    static constexpr float kMean[64] = {
+        0.5126f, 0.7721f, -0.0631f, 1.3506f, -0.7855f, -2.1025f, -0.3458f, 1.3722f,
+        1.8873f, -1.7177f, -0.6510f, 0.2732f, 0.7562f, -0.6163f, -1.0277f, 3.8363f,
+        2.0210f, 0.0472f, 0.9320f, 2.0087f, 2.4954f, -0.1391f, -1.4249f, 1.8464f,
+        -0.5236f, 1.2826f, 3.7046f, -1.3035f, 2.7286f, -1.4518f, -1.9036f, -1.9955f,
+        -0.0342f, -1.0265f, -0.7636f, 3.0555f, 0.0746f, -3.0751f, -0.1076f, 1.7376f,
+        -1.0914f, -1.9435f, -0.2784f, -1.3680f, 0.4809f, -0.4433f, 0.3764f, 0.5729f,
+        -2.0595f, 1.0960f, -1.3260f, -2.0211f, -5.0179f, 0.5275f, 4.0162f, 1.8505f,
+        0.3026f, 1.9373f, 1.4937f, 0.2632f, 0.5547f, -1.7121f, -0.1562f, 0.0304f
+    };
+    static constexpr float kStd[64] = {
+        3.2001f, 3.2936f, 3.4321f, 3.0091f, 3.1061f, 4.0379f, 4.0705f, 3.7910f,
+        3.0785f, 3.6500f, 3.9308f, 3.0904f, 2.8778f, 3.7675f, 3.7320f, 5.0756f,
+        3.2864f, 4.0397f, 3.1317f, 4.0443f, 2.9249f, 3.9454f, 3.0988f, 4.2489f,
+        3.4896f, 3.8513f, 3.9323f, 3.4719f, 3.7498f, 4.2830f, 3.5694f, 4.2467f,
+        3.9037f, 3.2947f, 5.0770f, 3.5075f, 3.2700f, 3.4767f, 2.8063f, 5.1125f,
+        3.5327f, 4.7833f, 3.1286f, 4.1819f, 3.8527f, 3.8312f, 3.5605f, 4.3875f,
+        3.9624f, 4.0168f, 3.5643f, 4.0550f, 5.5614f, 4.2963f, 4.4080f, 3.4959f,
+        3.8747f, 3.7608f, 3.5735f, 3.1490f, 3.7662f, 3.6746f, 3.4563f, 3.8161f
+    };
+    std::memcpy(latents_mean_, kMean, sizeof(kMean));
+    std::memcpy(latents_std_, kStd, sizeof(kStd));
+
+    SafeTensorsFile sf(vae_safetensors_path);
+
+    auto upload_bf16 = [&](const std::string & name) -> bf16 * {
+        const auto & tv = sf.get(name);
+        const size_t n = static_cast<size_t>(tv.n_elements());
+        auto * p = sycl::malloc_device<bf16>(n, q_);
+        if (!p) throw std::runtime_error("QwenImage21VaeEncoder: OOM for " + name);
+        owned_ptrs_.push_back(p);
+        weight_bytes_ += n * sizeof(bf16);
+        if (tv.dtype == DType::BF16) {
+            q_.memcpy(p, tv.data, n * sizeof(bf16)).wait();
+        } else if (tv.dtype == DType::F32) {
+            std::vector<bf16> tmp(n);
+            const auto * src = reinterpret_cast<const float *>(tv.data);
+            for (size_t i = 0; i < n; ++i) tmp[i] = static_cast<bf16>(src[i]);
+            q_.memcpy(p, tmp.data(), n * sizeof(bf16)).wait();
+        } else {
+            throw std::runtime_error("QwenImage21VaeEncoder: unsupported dtype for " + name);
+        }
+        return p;
+    };
+
+    auto load_conv = [&](const std::string & pref) -> ConvW {
+        const auto & tv = sf.get(pref + ".weight");
+        ConvW cw;
+        cw.c_out = static_cast<int>(tv.shape[0]);
+        cw.c_in  = static_cast<int>(tv.shape[1]);
+        cw.k     = static_cast<int>(tv.shape.back());
+        cw.w     = upload_bf16(pref + ".weight");
+        cw.b     = upload_bf16(pref + ".bias");
+        return cw;
+    };
+
+    auto load_norm = [&](const std::string & name) -> NormW {
+        const auto & tv = sf.get(name);
+        NormW nw;
+        nw.c = static_cast<int>(tv.shape[0]);
+        nw.gamma = upload_bf16(name);
+        return nw;
+    };
+
+    auto load_resblock = [&](const std::string & pref) -> ResBlockW {
+        ResBlockW rb;
+        rb.norm1 = load_norm(pref + ".residual.0.gamma");
+        rb.conv1 = load_conv(pref + ".residual.2");
+        rb.norm2 = load_norm(pref + ".residual.3.gamma");
+        rb.conv2 = load_conv(pref + ".residual.6");
+        if (sf.find(pref + ".shortcut.weight")) {
+            rb.has_shortcut = true;
+            rb.shortcut = load_conv(pref + ".shortcut");
+        }
+        return rb;
+    };
+
+    conv_in_ = load_conv("encoder.conv1");
+    static constexpr int kFactorT[5] = {1, 2, 2, 2, 1};
+    for (int s = 0; s < 5; ++s) {
+        const std::string sp = "encoder.downsamples." + std::to_string(s) + ".downsamples.";
+        for (int b = 0; b < 2; ++b) {
+            down_[s].blocks[b] = load_resblock(sp + std::to_string(b));
+        }
+        if (sf.find(sp + "2.resample.1.weight")) {
+            down_[s].has_downsample = true;
+            down_[s].downsample_conv = load_conv(sp + "2.resample.1");
+            down_[s].factor_t = kFactorT[s];
+            down_[s].factor_s = 2;
+        } else {
+            down_[s].factor_t = 1;
+            down_[s].factor_s = 1;
+        }
+    }
+    mid_b0_ = load_resblock("encoder.middle.0");
+    mid_attn_.norm     = load_norm("encoder.middle.1.norm.gamma");
+    mid_attn_.qkv      = load_conv("encoder.middle.1.to_qkv");
+    mid_attn_.proj_out = load_conv("encoder.middle.1.proj");
+    mid_b2_ = load_resblock("encoder.middle.2");
+    head_.norm = load_norm("encoder.head.0.gamma");
+    head_.conv = load_conv("encoder.head.2");
+    quant_conv_ = load_conv("conv1");
+}
+
+QwenImage21VaeEncoder::~QwenImage21VaeEncoder() {
+    for (void * p : owned_ptrs_) sycl::free(p, q_);
+}
+
+void QwenImage21VaeEncoder::conv2d_nhwc(
+    const ConvW & cw, const bf16 * in, bf16 * out,
+    int H, int W, bf16 * im2col_buf, int max_strip_rows) {
+    const int HW = H * W;
+    if (cw.k == 1) {
+        bf16_gemm(q_, in, cw.w, out, HW, cw.c_out, cw.c_in);
+        add_bias_nhwc_q21(q_, out, cw.b, HW, cw.c_out);
+        return;
+    }
+    const int K = cw.c_in * 9;
+    const int strip_h = std::max(1, std::min(H, max_strip_rows));
+    for (int y0 = 0; y0 < H; y0 += strip_h) {
+        const int sh = std::min(strip_h, H - y0);
+        im2col_3x3_strip_q21(q_, in, im2col_buf, H, W, cw.c_in, y0, sh);
+        bf16 * out_strip = out + static_cast<size_t>(y0) * W * cw.c_out;
+        bf16_gemm(q_, im2col_buf, cw.w, out_strip, sh * W, cw.c_out, K);
+        add_bias_nhwc_q21(q_, out_strip, cw.b, sh * W, cw.c_out);
+    }
+}
+
+void QwenImage21VaeEncoder::downsample_conv_nhwc(
+    const ConvW & cw, const bf16 * in, bf16 * out,
+    int H_in, int W_in, bf16 * im2col_buf, int max_strip_rows) {
+    const int H_out = H_in / 2;
+    const int W_out = W_in / 2;
+    const int K = cw.c_in * 9;
+    const int strip_h = std::max(1, std::min(H_out, max_strip_rows));
+    for (int oy0 = 0; oy0 < H_out; oy0 += strip_h) {
+        const int sh = std::min(strip_h, H_out - oy0);
+        im2col_3x3_stride2_q21(q_, in, im2col_buf, H_in, W_in, cw.c_in, oy0, sh);
+        bf16 * out_strip = out + static_cast<size_t>(oy0) * W_out * cw.c_out;
+        bf16_gemm(q_, im2col_buf, cw.w, out_strip, sh * W_out, cw.c_out, K);
+        add_bias_nhwc_q21(q_, out_strip, cw.b, sh * W_out, cw.c_out);
+    }
+}
+
+void QwenImage21VaeEncoder::run_resblock(
+    const ResBlockW & rb, const bf16 * in, bf16 * out,
+    bf16 * tmp, int H, int W, bf16 * im2col_buf, int max_strip_rows) {
+    const int HW = H * W;
+    rms_norm_nhwc(q_, in, rb.norm1.gamma, tmp, HW, rb.conv1.c_in, true);
+    conv2d_nhwc(rb.conv1, tmp, out, H, W, im2col_buf, max_strip_rows);
+    rms_norm_nhwc(q_, out, rb.norm2.gamma, tmp, HW, rb.conv2.c_in, true);
+    conv2d_nhwc(rb.conv2, tmp, out, H, W, im2col_buf, max_strip_rows);
+    if (rb.has_shortcut) {
+        conv2d_nhwc(rb.shortcut, in, tmp, H, W, im2col_buf, max_strip_rows);
+        add_bf16(q_, out, tmp, out, static_cast<size_t>(HW) * rb.conv2.c_out);
+    } else {
+        add_bf16(q_, out, in, out, static_cast<size_t>(HW) * rb.conv2.c_out);
+    }
+}
+
+void QwenImage21VaeEncoder::run_mid_attn(const bf16 * in, bf16 * out, bf16 * tmp, int H, int W) {
+    const int L = H * W;
+    constexpr int C = 768;
+    rms_norm_nhwc(q_, in, mid_attn_.norm.gamma, tmp, L, C, false);
+
+    auto * qkv_buf  = sycl::malloc_device<bf16>(static_cast<size_t>(L) * 3 * C, q_);
+    auto * q_buf    = sycl::malloc_device<bf16>(static_cast<size_t>(L) * C, q_);
+    auto * k_buf    = sycl::malloc_device<bf16>(static_cast<size_t>(L) * C, q_);
+    auto * v_buf    = sycl::malloc_device<bf16>(static_cast<size_t>(L) * C, q_);
+    auto * vt_buf   = sycl::malloc_device<bf16>(static_cast<size_t>(L) * C, q_);
+    auto * attn_out = sycl::malloc_device<bf16>(static_cast<size_t>(L) * C, q_);
+
+    conv2d_nhwc(mid_attn_.qkv, tmp, qkv_buf, H, W, nullptr, 1);
+    split_qkv_nhwc_q21(q_, qkv_buf, q_buf, k_buf, v_buf, L, C);
+    transpose_bf16_q21(q_, v_buf, vt_buf, L, C);
+
+    constexpr int TILE = 512;
+    auto * scores = sycl::malloc_device<bf16>(static_cast<size_t>(TILE) * L, q_);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(C));
+    for (int m0 = 0; m0 < L; m0 += TILE) {
+        const int bm = std::min(TILE, L - m0);
+        bf16_gemm(q_, q_buf + static_cast<size_t>(m0) * C, k_buf, scores, bm, L, C);
+        row_softmax_scaled_q21(q_, scores, bm, L, scale);
+        bf16_gemm(q_, scores, vt_buf, attn_out + static_cast<size_t>(m0) * C, bm, C, L);
+    }
+
+    conv2d_nhwc(mid_attn_.proj_out, attn_out, out, H, W, nullptr, 1);
+    add_bf16(q_, out, in, out, static_cast<size_t>(L) * C);
+
+    q_.wait();
+    sycl::free(qkv_buf, q_); sycl::free(q_buf, q_); sycl::free(k_buf, q_);
+    sycl::free(v_buf, q_); sycl::free(vt_buf, q_); sycl::free(attn_out, q_);
+    sycl::free(scores, q_);
+}
+
+std::vector<bf16> QwenImage21VaeEncoder::encode_rgba_to_latents(const uint8_t * rgba, int H_in, int W_in) {
+    if (H_in % 16 != 0 || W_in % 16 != 0 || H_in < 64 || W_in < 64) {
+        throw std::runtime_error("QwenImage21VaeEncoder: H and W must be multiples of 16 (>= 64)");
+    }
+
+    std::vector<bf16> h_in(static_cast<size_t>(H_in) * W_in * 4);
+    for (size_t i = 0; i < h_in.size(); ++i) {
+        h_in[i] = static_cast<bf16>(static_cast<float>(rgba[i]) / 127.5f - 1.0f);
+    }
+
+    const size_t max_feat = static_cast<size_t>(H_in) * W_in * 96;
+    constexpr size_t IM2COL_CAP = 16ULL * 1024 * 1024;
+    auto * buf_a      = sycl::malloc_device<bf16>(max_feat, q_);
+    auto * buf_b      = sycl::malloc_device<bf16>(max_feat, q_);
+    auto * buf_tmp    = sycl::malloc_device<bf16>(max_feat, q_);
+    auto * im2col_buf = sycl::malloc_device<bf16>(IM2COL_CAP, q_);
+
+    auto strip_rows = [&](int W, int C_in) {
+        const size_t per_row = static_cast<size_t>(W) * C_in * 9;
+        return static_cast<int>(std::max<size_t>(1, IM2COL_CAP / per_row));
+    };
+
+    q_.memcpy(buf_a, h_in.data(), h_in.size() * sizeof(bf16)).wait();
+
+    int H = H_in, W = W_in;
+    conv2d_nhwc(conv_in_, buf_a, buf_b, H, W, im2col_buf, strip_rows(W, 4));
+    std::swap(buf_a, buf_b);
+
+    for (int s = 0; s < 5; ++s) {
+        const auto & st = down_[s];
+        const int c_in_stage = st.blocks[0].conv1.c_in;
+        const int H_st = H, W_st = W;
+
+        const size_t in_elems = static_cast<size_t>(H_st) * W_st * c_in_stage;
+        auto * stage_in_save = sycl::malloc_device<bf16>(in_elems, q_);
+        q_.memcpy(stage_in_save, buf_a, in_elems * sizeof(bf16));
+
+        for (int b = 0; b < 2; ++b) {
+            const int c_max = std::max(st.blocks[b].conv1.c_in, st.blocks[b].conv2.c_in);
+            run_resblock(st.blocks[b], buf_a, buf_b, buf_tmp, H, W, im2col_buf, strip_rows(W, c_max));
+            std::swap(buf_a, buf_b);
+        }
+
+        const int c_out_stage = st.blocks[1].conv2.c_out;
+        if (st.has_downsample) {
+            downsample_conv_nhwc(st.downsample_conv, buf_a, buf_b, H, W, im2col_buf, strip_rows(W / 2, c_out_stage));
+            std::swap(buf_a, buf_b);
+            H /= 2;
+            W /= 2;
+        }
+        avg_down3d_add_nhwc(q_, stage_in_save, buf_a, H_st, W_st, c_in_stage, c_out_stage, st.factor_t, st.factor_s);
+        q_.wait();
+        sycl::free(stage_in_save, q_);
+    }
+
+    run_resblock(mid_b0_, buf_a, buf_b, buf_tmp, H, W, im2col_buf, strip_rows(W, 768));
+    run_mid_attn(buf_b, buf_a, buf_tmp, H, W);
+    run_resblock(mid_b2_, buf_a, buf_b, buf_tmp, H, W, im2col_buf, strip_rows(W, 768));
+    std::swap(buf_a, buf_b);
+
+    rms_norm_nhwc(q_, buf_a, head_.norm.gamma, buf_b, H * W, 768, true);
+    conv2d_nhwc(head_.conv, buf_b, buf_a, H, W, im2col_buf, strip_rows(W, 768));
+    conv2d_nhwc(quant_conv_, buf_a, buf_b, H, W, im2col_buf, 1);
+
+    std::vector<bf16> h_moments(static_cast<size_t>(H) * W * 128);
+    q_.memcpy(h_moments.data(), buf_b, h_moments.size() * sizeof(bf16)).wait();
+
+    sycl::free(buf_a, q_); sycl::free(buf_b, q_);
+    sycl::free(buf_tmp, q_); sycl::free(im2col_buf, q_);
+
+    // Take mean (first 64 channels) and normalize with (raw - mean) / std
+    std::vector<bf16> latents(static_cast<size_t>(H) * W * 64);
+    for (int i = 0; i < H * W; ++i) {
+        for (int c = 0; c < 64; ++c) {
+            const float raw = static_cast<float>(h_moments[static_cast<size_t>(i) * 128 + c]);
+            latents[static_cast<size_t>(i) * 64 + c] = static_cast<bf16>((raw - latents_mean_[c]) / latents_std_[c]);
+        }
+    }
+    return latents;
 }
 
 }  // namespace arcflux
