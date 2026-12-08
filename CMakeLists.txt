@@ -31,6 +31,8 @@ add_library(arcflux_core STATIC
   src/gguf_file.cpp
   src/kernels.cpp
   src/flux3_dit.cpp
+  src/qwen_image21_dit.cpp
+  src/qwen_image21_vae.cpp
   src/qwen3_te.cpp
   src/vae.cpp
   src/img_io.cpp
@@ -105,6 +107,9 @@ target_link_libraries(test-dit PRIVATE arcflux_core)
 
 add_executable(test-qwen3-te tests/test_qwen3_te.cpp)
 target_link_libraries(test-qwen3-te PRIVATE arcflux_core)
+
+add_executable(test-qwen21 tools/test_qwen21.cpp)
+target_link_libraries(test-qwen21 PRIVATE arcflux_core)
 
 add_executable(arcflux tools/arcflux_cli.cpp)
 target_link_libraries(arcflux PRIVATE arcflux_core)

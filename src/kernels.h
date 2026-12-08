@@ -115,6 +115,22 @@ void flash_attn_xmx_bf16(
     int H,
     int L);
 
+// Asymmetric / optionally causal XMX FlashAttention (head_dim = 128, BF16):
+// q_in:       [H, L_q, 128] bf16
+// k_in, v_in: [H, L_kv, 128] bf16
+// out:        [L_q, H * 128] bf16
+// Uses oneDNN SYCL Graph SDPA for unmasked L_q != L_kv (e.g. Prefix KV Cache) and exact SYCL online-softmax for causal.
+void flash_attn_xmx_bf16_asym(
+    sycl::queue & q,
+    const bf16 * q_in,
+    const bf16 * k_in,
+    const bf16 * v_in,
+    bf16 * out,
+    int H,
+    int L_q,
+    int L_kv,
+    bool causal = false);
+
 // Fused gated residual update: x[m, k] += gate[seg(m), k] * (a[m, k] + b[m, k]).
 void gated_residual_add(
     sycl::queue & q,

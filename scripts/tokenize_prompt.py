@@ -12,6 +12,7 @@ def main() -> None:
     ap.add_argument("--prompt", required=True, help="Prompt string")
     ap.add_argument("--pad-multiple", type=int, default=80, help="Pad length to multiple of N (default: 80)")
     ap.add_argument("--max-length", type=int, default=4096)
+    ap.add_argument("--qwen21", action="store_true", help="Use Qwen-Image-2.1 system prompt template (unpadded)")
     args = ap.parse_args()
 
     p = Path(args.tokenizer)
@@ -22,8 +23,15 @@ def main() -> None:
             p = p / "text_encoder" / "tokenizer.json"
 
     tok = Tokenizer.from_file(str(p))
-    # Exact Qwen3-VL chat template for single user prompt + generation prompt
-    formatted = f"<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n"
+    if args.qwen21:
+        formatted = (
+            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n"
+            f"<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n"
+        )
+        args.pad_multiple = 1
+    else:
+        # Exact Qwen3-VL chat template for single user prompt + generation prompt
+        formatted = f"<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n"
     enc = tok.encode(formatted, add_special_tokens=True)
     ids = enc.ids[: args.max_length]
     real_len = len(ids)

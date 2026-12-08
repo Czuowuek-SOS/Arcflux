@@ -514,6 +514,231 @@ void qk_rmsnorm_rope_4d(
         });
 }
 
+void flash_attn_xmx_bf16_asym(
+    sycl::queue & q,
+    const bf16 * q_in,
+    const bf16 * k_in,
+    const bf16 * v_in,
+    bf16 * out,
+    int H,
+    int L_q,
+    int L_kv,
+    bool causal) {
+#ifdef ARCFLUX_ONEDNN
+    if (!causal) {
+        using namespace dnnl::graph;
+        struct SdpaAsymEntry {
+            bool ok = false;
+            compiled_partition cp;
+            std::vector<logical_tensor> ins;
+            logical_tensor out_lt;
+            size_t id_q = 0, id_k = 0, id_v = 0, id_sc = 0;
+            bf16 * scale_dev = nullptr;
+            bf16 * tmp_out = nullptr;
+            bool out_strided_ok = false;
+        };
+        static sycl::queue * cached_q_ptr = nullptr;
+        static dnnl::engine eng;
+        static dnnl::stream strm;
+        static std::unordered_map<uint64_t, SdpaAsymEntry> cache;
+
+        if (cached_q_ptr != &q) {
+            cached_q_ptr = &q;
+            cache.clear();
+            auto alloc = sycl_interop::make_allocator(
+                [](size_t size, size_t align, const void * dev, const void * ctx) -> void * {
+                    return sycl::aligned_alloc_device(
+                        align > 0 ? align : 64, size,
+                        *static_cast<const sycl::device *>(dev),
+                        *static_cast<const sycl::context *>(ctx));
+                },
+                [](void * p, const void *, const void * ctx, void *) {
+                    if (p) sycl::free(p, *static_cast<const sycl::context *>(ctx));
+                });
+            eng = sycl_interop::make_engine_with_allocator(q.get_device(), q.get_context(), alloc);
+            strm = dnnl::sycl_interop::make_stream(eng, q);
+        }
+
+        const uint64_t key = (static_cast<uint64_t>(H) << 48) ^
+                             (static_cast<uint64_t>(L_q) << 24) ^
+                             static_cast<uint64_t>(L_kv);
+        auto it = cache.find(key);
+        if (it == cache.end()) {
+            SdpaAsymEntry e;
+            try {
+                using ltype = logical_tensor::layout_type;
+                using dt = logical_tensor::data_type;
+                using ldims = logical_tensor::dims;
+                constexpr int64_t D = 128;
+                const ldims q_sz  = {1, H, L_q, D};
+                const ldims kv_sz = {1, H, L_kv, D};
+                const ldims s_sz  = {1, H, L_q, L_kv};
+                const ldims sc_sz = {1, 1, 1, 1};
+                const ldims out_strided = {static_cast<int64_t>(H) * L_q * D, D, static_cast<int64_t>(H) * D, 1};
+
+                auto build = [&](bool direct_strided) -> bool {
+                    size_t id = 1;
+                    auto tq = logical_tensor(id++, dt::bf16, q_sz,  ltype::strided);
+                    auto tk = logical_tensor(id++, dt::bf16, kv_sz, ltype::strided);
+                    auto ts = logical_tensor(id++, dt::f32,  s_sz,  ltype::strided);
+                    auto bmm1 = op(id++, op::kind::MatMul, "bmm1");
+                    bmm1.set_attr<bool>(op::attr::transpose_b, true);
+                    bmm1.add_inputs({tq, tk});
+                    bmm1.add_outputs({ts});
+
+                    auto tsc = logical_tensor(id++, dt::bf16, sc_sz, ltype::strided);
+                    auto tscaled = logical_tensor(id++, dt::f32, s_sz, ltype::strided);
+                    auto sdiv = op(id++, op::kind::Divide, "scale_div");
+                    sdiv.add_inputs({ts, tsc});
+                    sdiv.add_outputs({tscaled});
+
+                    auto tprob = logical_tensor(id++, dt::bf16, s_sz, ltype::strided);
+                    auto smax = op(id++, op::kind::SoftMax, "softmax");
+                    smax.set_attr<int64_t>(op::attr::axis, -1);
+                    smax.set_attr<std::string>(op::attr::mode, "inf_as_zero");
+                    smax.add_inputs({tscaled});
+                    smax.add_outputs({tprob});
+
+                    auto tv = logical_tensor(id++, dt::bf16, kv_sz, ltype::strided);
+                    auto tout = direct_strided
+                        ? logical_tensor(id++, dt::bf16, q_sz, out_strided)
+                        : logical_tensor(id++, dt::bf16, q_sz, ltype::strided);
+                    auto bmm2 = op(id++, op::kind::MatMul, "bmm2");
+                    bmm2.add_inputs({tprob, tv});
+                    bmm2.add_outputs({tout});
+
+                    graph g(eng.get_kind());
+                    g.add_op(bmm1);
+                    g.add_op(sdiv);
+                    g.add_op(smax);
+                    g.add_op(bmm2);
+                    g.finalize();
+                    auto parts = g.get_partitions();
+                    if (parts.size() != 1 || !parts[0].is_supported()) return false;
+
+                    e.ins = parts[0].get_input_ports();
+                    e.out_lt = parts[0].get_output_ports()[0];
+                    e.cp = parts[0].compile(e.ins, {e.out_lt}, eng);
+                    e.out_lt = e.cp.query_logical_tensor(e.out_lt.get_id());
+                    e.id_q = tq.get_id();
+                    e.id_k = tk.get_id();
+                    e.id_v = tv.get_id();
+                    e.id_sc = tsc.get_id();
+                    e.out_strided_ok = direct_strided;
+                    return true;
+                };
+
+                bool built = build(true);
+                if (!built) built = build(false);
+                if (built) {
+                    e.scale_dev = sycl::malloc_device<bf16>(1, q);
+                    bf16 h_sqrt_d = static_cast<bf16>(std::sqrt(128.0f));
+                    q.memcpy(e.scale_dev, &h_sqrt_d, sizeof(bf16)).wait();
+                    if (!e.out_strided_ok) {
+                        e.tmp_out = sycl::malloc_device<bf16>(static_cast<size_t>(H) * L_q * 128, q);
+                    }
+                    e.ok = true;
+                }
+            } catch (...) {
+                e.ok = false;
+            }
+            it = cache.emplace(key, std::move(e)).first;
+        }
+
+        if (it->second.ok) {
+            auto & e = it->second;
+            std::vector<tensor> in_t;
+            in_t.reserve(e.ins.size());
+            for (const auto & lt : e.ins) {
+                void * ptr = nullptr;
+                const size_t lid = lt.get_id();
+                if (lid == e.id_q) ptr = const_cast<bf16 *>(q_in);
+                else if (lid == e.id_k) ptr = const_cast<bf16 *>(k_in);
+                else if (lid == e.id_v) ptr = const_cast<bf16 *>(v_in);
+                else if (lid == e.id_sc) ptr = e.scale_dev;
+                in_t.emplace_back(lt, eng, ptr);
+            }
+            bf16 * dst_ptr = e.out_strided_ok ? out : e.tmp_out;
+            std::vector<tensor> out_vec;
+            out_vec.emplace_back(e.out_lt, eng, dst_ptr);
+            sycl_interop::execute(e.cp, strm, in_t, out_vec);
+
+            if (!e.out_strided_ok) {
+                const int D = 128;
+                const int hidden = H * D;
+                const size_t total = static_cast<size_t>(H) * L_q * D;
+                const size_t wg = 256;
+                const size_t gs = ((total + wg - 1) / wg) * wg;
+                const bf16 * src = e.tmp_out;
+                q.parallel_for(sycl::nd_range<1>(gs, wg), [=](sycl::nd_item<1> ix) {
+                    const size_t idx = ix.get_global_id(0);
+                    if (idx >= total) return;
+                    const int d = static_cast<int>(idx % D);
+                    const int l = static_cast<int>((idx / D) % L_q);
+                    const int h = static_cast<int>(idx / (static_cast<size_t>(L_q) * D));
+                    out[static_cast<size_t>(l) * hidden + h * D + d] = src[idx];
+                });
+            }
+            return;
+        }
+    }
+#endif
+
+    // Exact SYCL online-softmax FP32-accumulated attention (supports arbitrary L_q, L_kv, and causal mask).
+    // 1 sub-group of 16 threads per (head, q_row), each thread holds 8 of the 128 head dims!
+    constexpr int D = 128;
+    constexpr int SG = 16;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const int hidden = H * D;
+    const size_t n_rows = static_cast<size_t>(H) * L_q;
+
+    q.parallel_for(
+        sycl::nd_range<1>(n_rows * SG, SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const size_t wg_id = it.get_group(0);
+            const int lane = static_cast<int>(it.get_local_id(0));  // 0..15 -> 8 dims each
+            const int h = static_cast<int>(wg_id / L_q);
+            const int qi = static_cast<int>(wg_id % L_q);
+
+            const bf16 * qr = q_in + (static_cast<size_t>(h) * L_q + qi) * D + lane * 8;
+            float qv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qv[i] = static_cast<float>(qr[i]);
+
+            const int k_limit = causal ? std::min(L_kv, qi + 1) : L_kv;
+            float m = -1e30f;
+            float lsum = 0.0f;
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+            const bf16 * kh_base = k_in + static_cast<size_t>(h) * L_kv * D;
+            const bf16 * vh_base = v_in + static_cast<size_t>(h) * L_kv * D;
+
+            for (int ki = 0; ki < k_limit; ++ki) {
+                const bf16 * kr = kh_base + static_cast<size_t>(ki) * D + lane * 8;
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dot += qv[i] * static_cast<float>(kr[i]);
+                float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>{}) * scale;
+
+                const float mn = sycl::fmax(m, score);
+                const float alpha = sycl::exp(m - mn);
+                const float p = sycl::exp(score - mn);
+                lsum = lsum * alpha + p;
+                m = mn;
+
+                const bf16 * vr = vh_base + static_cast<size_t>(ki) * D + lane * 8;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[i] = acc[i] * alpha + p * static_cast<float>(vr[i]);
+            }
+
+            const float inv_l = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+            bf16 * dst = out + static_cast<size_t>(qi) * hidden + h * D + lane * 8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[i] = static_cast<bf16>(acc[i] * inv_l);
+        });
+}
+
 void flash_attn_xmx_bf16(
     sycl::queue & q,
     const bf16 * q_in,
@@ -522,7 +747,9 @@ void flash_attn_xmx_bf16(
     bf16 * out,
     int H,
     int L) {
-#ifdef ARCFLUX_ONEDNN
+    flash_attn_xmx_bf16_asym(q, q_in, k_in, v_in, out, H, L, L, false);
+    return;
+#ifdef ARCFLUX_ONEDNN_UNUSED_LEGACY
     {
         using namespace dnnl::graph;
         struct SdpaCacheEntry {

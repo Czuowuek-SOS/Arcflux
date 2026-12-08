@@ -382,7 +382,7 @@ void swiglu_mul_bf16(sycl::queue & q, const bf16 * gate, const bf16 * up, bf16 *
 
 }  // namespace
 
-Qwen3TextEncoder::Qwen3TextEncoder(sycl::queue & q, const std::string & gguf_path) : q_(q) {
+Qwen3TextEncoder::Qwen3TextEncoder(sycl::queue & q, const std::string & gguf_path, bool all_layers) : q_(q) {
     gguf_ = std::make_unique<GgufFile>(gguf_path);
     const std::string arch = gguf_->get("general.architecture").s;
     auto get_i = [&](const std::string & suffix, int def) {
@@ -395,7 +395,7 @@ Qwen3TextEncoder::Qwen3TextEncoder(sycl::queue & q, const std::string & gguf_pat
     };
 
     cfg_.n_layer = get_i("block_count", 36);
-    cfg_.n_used_layers = std::min(32, cfg_.n_layer);
+    cfg_.n_used_layers = all_layers ? cfg_.n_layer : std::min(32, cfg_.n_layer);
     cfg_.n_embd = get_i("embedding_length", 2560);
     cfg_.n_ff = get_i("feed_forward_length", 9728);
     cfg_.n_head = get_i("attention.head_count", 32);
@@ -569,6 +569,91 @@ std::vector<bf16> Qwen3TextEncoder::encode(
     sycl::free(d_gate, q_); sycl::free(d_up, q_);
     sycl::free(d_mask, q_); sycl::free(d_pos, q_);
     return out;
+}
+
+std::vector<bf16> Qwen3TextEncoder::encode_last_hidden(
+    const std::vector<int32_t> & token_ids,
+    const std::vector<uint8_t> * attention_mask,
+    bool drop_system_turn) {
+    const int L = static_cast<int>(token_ids.size());
+    if (L <= 0) return {};
+
+    const int D = cfg_.n_embd;
+    const int FF = cfg_.n_ff;
+    const int Q_DIM = cfg_.n_head * cfg_.head_dim;
+    const int KV_DIM = cfg_.n_head_kv * cfg_.head_dim;
+
+    std::vector<bf16> h_emb;
+    lookup_embeddings_host(token_ids, h_emb);
+
+    std::vector<uint8_t> h_mask(L, 1);
+    if (attention_mask && static_cast<int>(attention_mask->size()) == L) {
+        h_mask = *attention_mask;
+    }
+
+    std::vector<int32_t> h_pos(L);
+    int c = 0;
+    for (int i = 0; i < L; ++i) h_pos[i] = h_mask[i] ? c++ : 1;
+
+    auto * d_x     = sycl::malloc_device<bf16>(static_cast<size_t>(L) * D, q_);
+    auto * d_norm  = sycl::malloc_device<bf16>(static_cast<size_t>(L) * D, q_);
+    auto * d_q     = sycl::malloc_device<bf16>(static_cast<size_t>(L) * Q_DIM, q_);
+    auto * d_k     = sycl::malloc_device<bf16>(static_cast<size_t>(L) * KV_DIM, q_);
+    auto * d_v     = sycl::malloc_device<bf16>(static_cast<size_t>(L) * KV_DIM, q_);
+    auto * d_att   = sycl::malloc_device<bf16>(static_cast<size_t>(L) * Q_DIM, q_);
+    auto * d_proj  = sycl::malloc_device<bf16>(static_cast<size_t>(L) * D, q_);
+    auto * d_gate  = sycl::malloc_device<bf16>(static_cast<size_t>(L) * FF, q_);
+    auto * d_up    = sycl::malloc_device<bf16>(static_cast<size_t>(L) * FF, q_);
+    auto * d_mask  = sycl::malloc_device<uint8_t>(L, q_);
+    auto * d_pos   = sycl::malloc_device<int32_t>(L, q_);
+
+    q_.memcpy(d_x, h_emb.data(), h_emb.size() * sizeof(bf16));
+    q_.memcpy(d_mask, h_mask.data(), L * sizeof(uint8_t));
+    q_.memcpy(d_pos, h_pos.data(), L * sizeof(int32_t)).wait();
+
+    for (int l = 0; l < cfg_.n_used_layers; ++l) {
+        const auto & lw = layers_[l];
+        rmsnorm_bf16(q_, d_x, lw.attn_norm, d_norm, L, D, cfg_.rms_eps);
+        dequant_and_gemm(d_norm, lw.wq, d_q, L);
+        dequant_and_gemm(d_norm, lw.wk, d_k, L);
+        dequant_and_gemm(d_norm, lw.wv, d_v, L);
+        qk_norm_rope_neox_1d(q_, d_q, d_k, lw.q_norm, lw.k_norm, d_pos, cfg_.n_head, cfg_.n_head_kv, L, cfg_.rms_eps, cfg_.rope_theta);
+        causal_gqa_attn_bf16(q_, d_q, d_k, d_v, d_mask, d_att, cfg_.n_head, cfg_.n_head_kv, L);
+        dequant_and_gemm(d_att, lw.wo, d_proj, L);
+        add_bf16(q_, d_x, d_proj, d_x, L * D);
+
+        rmsnorm_bf16(q_, d_x, lw.ffn_norm, d_norm, L, D, cfg_.rms_eps);
+        dequant_and_gemm(d_norm, lw.w_gate, d_gate, L);
+        dequant_and_gemm(d_norm, lw.w_up, d_up, L);
+        swiglu_mul_bf16(q_, d_gate, d_up, d_gate, L * FF);
+        dequant_and_gemm(d_gate, lw.w_down, d_proj, L);
+        add_bf16(q_, d_x, d_proj, d_x, L * D);
+    }
+
+    std::vector<bf16> h_all(static_cast<size_t>(L) * D);
+    q_.memcpy(h_all.data(), d_x, h_all.size() * sizeof(bf16)).wait();
+
+    sycl::free(d_x, q_); sycl::free(d_norm, q_);
+    sycl::free(d_q, q_); sycl::free(d_k, q_); sycl::free(d_v, q_);
+    sycl::free(d_att, q_); sycl::free(d_proj, q_);
+    sycl::free(d_gate, q_); sycl::free(d_up, q_);
+    sycl::free(d_mask, q_); sycl::free(d_pos, q_);
+
+    int start_tok = 0;
+    if (drop_system_turn) {
+        int seen = 0;
+        for (int i = 0; i < L; ++i) {
+            if (token_ids[i] == 151644) {  // <|im_start|>
+                ++seen;
+                if (seen == 2) {
+                    start_tok = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (start_tok == 0) return h_all;
+    return std::vector<bf16>(h_all.begin() + static_cast<size_t>(start_tok) * D, h_all.end());
 }
 
 }  // namespace arcflux

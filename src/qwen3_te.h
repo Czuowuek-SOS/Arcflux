@@ -30,7 +30,7 @@ struct Qwen3Config {
 
 class Qwen3TextEncoder {
 public:
-    Qwen3TextEncoder(sycl::queue & q, const std::string & gguf_path);
+    Qwen3TextEncoder(sycl::queue & q, const std::string & gguf_path, bool all_layers = false);
     ~Qwen3TextEncoder();
     Qwen3TextEncoder(const Qwen3TextEncoder &) = delete;
     Qwen3TextEncoder & operator=(const Qwen3TextEncoder &) = delete;
@@ -42,6 +42,14 @@ public:
         const std::vector<int32_t> & token_ids,
         const std::vector<uint8_t> * attention_mask = nullptr,
         const std::vector<int32_t> * position_ids = nullptr);
+
+    // Encode prompt for Qwen-Image-2.1: runs all loaded layers and returns raw last-layer hidden state
+    // [L_kept, n_embd] bf16 WITHOUT final RMSNorm. If drop_system_turn is true, drops everything before
+    // the second <|im_start|> token (id == 151644).
+    std::vector<bf16> encode_last_hidden(
+        const std::vector<int32_t> & token_ids,
+        const std::vector<uint8_t> * attention_mask = nullptr,
+        bool drop_system_turn = true);
 
     const Qwen3Config & config() const { return cfg_; }
     size_t vram_weights_bytes() const { return weight_bytes_; }
