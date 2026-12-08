@@ -129,6 +129,39 @@ void slice_heads_bf16(
     });
 }
 
+// Strided residual add: dst[l, out_col_offset + n] += src[l, n] for l in [0..L), n in [0..N).
+void add_strided_bf16(
+    sycl::queue & q, bf16 * dst, const bf16 * src,
+    int L, int N, int out_stride, int out_col_offset) {
+    const size_t total = static_cast<size_t>(L) * N;
+    constexpr size_t WG = 256;
+    const size_t gs = ((total + WG - 1) / WG) * WG;
+    q.parallel_for(sycl::nd_range<1>(gs, WG), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        const int l = static_cast<int>(i / N);
+        const int n = static_cast<int>(i % N);
+        const size_t di = static_cast<size_t>(l) * out_stride + (out_col_offset + n);
+        dst[di] = static_cast<bf16>(static_cast<float>(dst[di]) + static_cast<float>(src[i]));
+    });
+}
+
+// Compute unrotated SwiGLU activation in BF16: out[l, k] = silu(gate_up[l, k]) * gate_up[l, K + k].
+void swiglu_bf16_unrotated(sycl::queue & q, const bf16 * gate_up, bf16 * out, int L, int K) {
+    const size_t total = static_cast<size_t>(L) * K;
+    constexpr size_t WG = 256;
+    const size_t gs = ((total + WG - 1) / WG) * WG;
+    q.parallel_for(sycl::nd_range<1>(gs, WG), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        const int l = static_cast<int>(i / K);
+        const int k = static_cast<int>(i % K);
+        const float g = static_cast<float>(gate_up[static_cast<size_t>(l) * (2 * K) + k]);
+        const float u = static_cast<float>(gate_up[static_cast<size_t>(l) * (2 * K) + K + k]);
+        out[i] = static_cast<bf16>((g / (1.0f + sycl::exp(-g))) * u);
+    });
+}
+
 }  // namespace
 
 std::vector<float> compute_rope_embed_3d_fp32(const float * ids, int L) {
@@ -277,8 +310,112 @@ QwenImage21DiT::QwenImage21DiT(sycl::queue & q, const std::string & safetensors_
 }
 
 QwenImage21DiT::~QwenImage21DiT() {
+    clear_loras();
     free_scratch();
     for (void * p : owned_ptrs_) sycl::free(p, q_);
+}
+
+void QwenImage21DiT::clear_loras() {
+    for (auto & ad : loras_) {
+        for (void * p : ad.owned_ptrs) sycl::free(p, q_);
+    }
+    loras_.clear();
+}
+
+void QwenImage21DiT::add_lora(const std::string & lora_safetensors_path, float scale) {
+    SafeTensorsFile sf(lora_safetensors_path);
+    LoraAdapter ad;
+
+    auto upload_scaled_bf16 = [&](const SafeTensorView & tv, float mult) -> bf16 * {
+        const size_t n = static_cast<size_t>(tv.n_elements());
+        std::vector<bf16> tmp(n);
+        if (tv.dtype == DType::F16) {
+            const auto * src = reinterpret_cast<const sycl::half *>(tv.data);
+            for (size_t i = 0; i < n; ++i) tmp[i] = static_cast<bf16>(static_cast<float>(src[i]) * mult);
+        } else if (tv.dtype == DType::BF16) {
+            const auto * src = reinterpret_cast<const bf16 *>(tv.data);
+            for (size_t i = 0; i < n; ++i) tmp[i] = static_cast<bf16>(static_cast<float>(src[i]) * mult);
+        } else if (tv.dtype == DType::F32) {
+            const auto * src = reinterpret_cast<const float *>(tv.data);
+            for (size_t i = 0; i < n; ++i) tmp[i] = static_cast<bf16>(src[i] * mult);
+        } else {
+            throw std::runtime_error("QwenImage21DiT::add_lora: unsupported LoRA dtype");
+        }
+        auto * p = sycl::malloc_device<bf16>(n, q_);
+        if (!p) throw std::runtime_error("QwenImage21DiT::add_lora: OOM");
+        ad.owned_ptrs.push_back(p);
+        q_.memcpy(p, tmp.data(), n * sizeof(bf16)).wait();
+        return p;
+    };
+
+    auto try_load_pair = [&](int blk, const std::string & sub) -> LoraPair {
+        static const char * kPrefs[] = {
+            "diffusion_model.transformer_blocks.",
+            "transformer.transformer_blocks.",
+            "transformer_blocks.",
+        };
+        const SafeTensorView * ta = nullptr;
+        const SafeTensorView * tb = nullptr;
+        const SafeTensorView * tal = nullptr;
+        for (const char * pref : kPrefs) {
+            std::string base = std::string(pref) + std::to_string(blk) + "." + sub;
+            ta = sf.find(base + ".lora_A.weight");
+            tb = sf.find(base + ".lora_B.weight");
+            if (!ta || !tb) {
+                ta = sf.find(base + ".lora_down.weight");
+                tb = sf.find(base + ".lora_up.weight");
+            }
+            if (ta && tb) {
+                tal = sf.find(base + ".alpha");
+                break;
+            }
+        }
+        LoraPair lp;
+        if (!ta || !tb) return lp;
+        lp.rank = static_cast<int>(ta->shape[0]);
+        lp.K    = static_cast<int>(ta->shape[1]);
+        lp.N    = static_cast<int>(tb->shape[0]);
+        float eff_scale = scale;
+        if (tal && tal->n_elements() == 1) {
+            float alpha = static_cast<float>(lp.rank);
+            if (tal->dtype == DType::F32) alpha = *reinterpret_cast<const float *>(tal->data);
+            else if (tal->dtype == DType::F16) alpha = static_cast<float>(*reinterpret_cast<const sycl::half *>(tal->data));
+            else if (tal->dtype == DType::BF16) alpha = static_cast<float>(*reinterpret_cast<const bf16 *>(tal->data));
+            eff_scale = scale * (alpha / static_cast<float>(lp.rank));
+        }
+        lp.a = upload_scaled_bf16(*ta, 1.0f);
+        lp.b = upload_scaled_bf16(*tb, eff_scale);
+        return lp;
+    };
+
+    int loaded_pairs = 0;
+    for (int i = 0; i < QwenImage21Config::NUM_LAYERS; ++i) {
+        auto & bl = ad.blocks[i];
+        bl.to_q       = try_load_pair(i, "attn.to_q");
+        bl.to_k       = try_load_pair(i, "attn.to_k");
+        bl.to_v       = try_load_pair(i, "attn.to_v");
+        bl.to_out     = try_load_pair(i, "attn.to_out.0");
+        bl.gate_up    = try_load_pair(i, "img_mlp.gate_up");
+        bl.gate_layer = try_load_pair(i, "img_mlp.gate_layer");
+        bl.proj       = try_load_pair(i, "img_mlp.proj");
+        bl.mlp_out    = try_load_pair(i, "img_mlp.out");
+        for (const auto * lp : {&bl.to_q, &bl.to_k, &bl.to_v, &bl.to_out, &bl.gate_up, &bl.gate_layer, &bl.proj, &bl.mlp_out}) {
+            if (lp->a) ++loaded_pairs;
+        }
+    }
+    if (loaded_pairs == 0) {
+        throw std::runtime_error("QwenImage21DiT::add_lora: no matching Qwen-Image-2.1 LoRA tensors found in " + lora_safetensors_path);
+    }
+    loras_.push_back(std::move(ad));
+}
+
+void QwenImage21DiT::apply_lora_pair(
+    const LoraPair & lp, const bf16 * x_in, bf16 * out_dst,
+    int L, int out_stride, int out_col_offset, bf16 * tmp_r, bf16 * tmp_n) {
+    if (!lp.a || !lp.b) return;
+    bf16_gemm(q_, x_in, lp.a, tmp_r, L, lp.rank, lp.K);
+    bf16_gemm(q_, tmp_r, lp.b, tmp_n, L, lp.N, lp.rank);
+    add_strided_bf16(q_, out_dst, tmp_n, L, lp.N, out_stride, out_col_offset);
 }
 
 void QwenImage21DiT::ensure_scratch(int max_tokens, int max_kv) {
@@ -451,6 +588,57 @@ std::vector<float> QwenImage21DiT::denoise(
     auto * d_vel_bf  = sycl::malloc_device<bf16>(static_cast<size_t>(n_img) * CH, q_);
     auto * d_scale_o = sycl::malloc_device<bf16>(HID, q_);
 
+    // Optional LoRA scratch buffers (allocated ONLY when at least one LoRA is loaded!)
+    const bool has_lora = !loras_.empty();
+    int max_lora_rank = 0;
+    for (const auto & ad : loras_) {
+        for (int i = 0; i < NL; ++i) {
+            const auto & bl = ad.blocks[i];
+            for (const auto * lp : {&bl.to_q, &bl.to_k, &bl.to_v, &bl.to_out, &bl.gate_up, &bl.gate_layer, &bl.proj, &bl.mlp_out}) {
+                max_lora_rank = std::max(max_lora_rank, lp->rank);
+            }
+        }
+    }
+    const int max_L = std::max(n_img, L_prefix);
+    bf16 * d_lora_ln    = has_lora ? sycl::malloc_device<bf16>(static_cast<size_t>(max_L) * HID, q_) : nullptr;
+    bf16 * d_lora_swi   = has_lora ? sycl::malloc_device<bf16>(static_cast<size_t>(max_L) * MH, q_) : nullptr;
+    bf16 * d_lora_tmp_r = has_lora ? sycl::malloc_device<bf16>(static_cast<size_t>(max_L) * max_lora_rank, q_) : nullptr;
+    bf16 * d_lora_tmp_n = has_lora ? sycl::malloc_device<bf16>(static_cast<size_t>(max_L) * 2 * MH, q_) : nullptr;
+
+    auto apply_qkv_loras = [&](int l, const bf16 * x_in, const bf16 * scale1, int L) {
+        if (!has_lora) return;
+        layernorm_adaln_bf16(q_, x_in, scale1, scratch_.zero_4096, d_lora_ln, L, HID);
+        for (const auto & ad : loras_) {
+            const auto & bl = ad.blocks[l];
+            apply_lora_pair(bl.to_q, d_lora_ln, scratch_.big_bf16, L, 3 * HID, 0 * HID, d_lora_tmp_r, d_lora_tmp_n);
+            apply_lora_pair(bl.to_k, d_lora_ln, scratch_.big_bf16, L, 3 * HID, 1 * HID, d_lora_tmp_r, d_lora_tmp_n);
+            apply_lora_pair(bl.to_v, d_lora_ln, scratch_.big_bf16, L, 3 * HID, 2 * HID, d_lora_tmp_r, d_lora_tmp_n);
+        }
+    };
+    auto apply_attn_out_loras = [&](int l, const bf16 * attn_in, int L) {
+        if (!has_lora) return;
+        for (const auto & ad : loras_) {
+            apply_lora_pair(ad.blocks[l].to_out, attn_in, scratch_.block_out, L, HID, 0, d_lora_tmp_r, d_lora_tmp_n);
+        }
+    };
+    auto apply_mlp_in_loras = [&](int l, const bf16 * x_in, const bf16 * scale2, int L) {
+        if (!has_lora) return;
+        layernorm_adaln_bf16(q_, x_in, scale2, scratch_.zero_4096, d_lora_ln, L, HID);
+        for (const auto & ad : loras_) {
+            const auto & bl = ad.blocks[l];
+            apply_lora_pair(bl.gate_up,    d_lora_ln, scratch_.big_bf16, L, 2 * MH, 0,  d_lora_tmp_r, d_lora_tmp_n);
+            apply_lora_pair(bl.gate_layer, d_lora_ln, scratch_.big_bf16, L, 2 * MH, 0,  d_lora_tmp_r, d_lora_tmp_n);
+            apply_lora_pair(bl.proj,       d_lora_ln, scratch_.big_bf16, L, 2 * MH, MH, d_lora_tmp_r, d_lora_tmp_n);
+        }
+    };
+    auto apply_mlp_out_loras = [&](int l, const bf16 * gate_up_in, int L) {
+        if (!has_lora) return;
+        swiglu_bf16_unrotated(q_, gate_up_in, d_lora_swi, L, MH);
+        for (const auto & ad : loras_) {
+            apply_lora_pair(ad.blocks[l].mlp_out, d_lora_swi, scratch_.block_out, L, HID, 0, d_lora_tmp_r, d_lora_tmp_n);
+        }
+    };
+
     // =========================================================================
     // Phase 1: Prefix KV Cache pre-pass (t = 0 modulation, runs ONCE!)
     // =========================================================================
@@ -501,6 +689,7 @@ std::vector<float> QwenImage21DiT::denoise(
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.qkv_w, scratch_.s_act, bw.qkv_s,
                 scratch_.gemm_i32, scratch_.big_bf16, L_prefix, 3 * HID, HID);
+            apply_qkv_loras(l, d_x_pref, scale1_p, L_prefix);
             qkv_split_rmsnorm_rope_4d(
                 q_, scratch_.big_bf16, 3 * HID, bw.q_norm_f32, bw.k_norm_f32, d_freqs_prefix,
                 scratch_.q_buf, scratch_.k_buf, scratch_.v_buf, NH, L_prefix);
@@ -563,6 +752,7 @@ std::vector<float> QwenImage21DiT::denoise(
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.attn_out_w, scratch_.s_act, bw.attn_out_s,
                 scratch_.gemm_i32, scratch_.block_out, L_prefix, HID, HID);
+            apply_attn_out_loras(l, scratch_.attn_buf, L_prefix);
             gated_residual_single_bf16(q_, d_x_pref, scratch_.block_out, gate1_p, L_prefix, HID);
 
             layernorm_adaln_convrot_quant_int8(
@@ -571,12 +761,14 @@ std::vector<float> QwenImage21DiT::denoise(
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.gate_up_w, scratch_.s_act, bw.gate_up_s,
                 scratch_.gemm_i32, scratch_.big_bf16, L_prefix, 2 * MH, HID);
+            apply_mlp_in_loras(l, d_x_pref, scale2_p, L_prefix);
             swiglu_convrot_quant_int8(
                 q_, scratch_.big_bf16, 2 * MH, 0,
                 scratch_.q_act, scratch_.s_act, L_prefix, MH, nullptr);
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.mlp_out_w, scratch_.s_act, bw.mlp_out_s,
                 scratch_.gemm_i32, scratch_.block_out, L_prefix, HID, MH);
+            apply_mlp_out_loras(l, scratch_.big_bf16, L_prefix);
             gated_residual_single_bf16(q_, d_x_pref, scratch_.block_out, gate2_p, L_prefix, HID);
         }
         q_.wait();
@@ -615,6 +807,7 @@ std::vector<float> QwenImage21DiT::denoise(
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.qkv_w, scratch_.s_act, bw.qkv_s,
                 scratch_.gemm_i32, scratch_.big_bf16, n_img, 3 * HID, HID);
+            apply_qkv_loras(l, d_x_img, scale1_t, n_img);
             qkv_split_rmsnorm_rope_4d(
                 q_, scratch_.big_bf16, 3 * HID, bw.q_norm_f32, bw.k_norm_f32, d_freqs_target,
                 scratch_.q_buf, scratch_.k_buf, scratch_.v_buf, NH, n_img);
@@ -635,6 +828,7 @@ std::vector<float> QwenImage21DiT::denoise(
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.attn_out_w, scratch_.s_act, bw.attn_out_s,
                 scratch_.gemm_i32, scratch_.block_out, n_img, HID, HID);
+            apply_attn_out_loras(l, scratch_.attn_buf, n_img);
             gated_residual_single_bf16(q_, d_x_img, scratch_.block_out, gate1_t, n_img, HID);
 
             layernorm_adaln_convrot_quant_int8(
@@ -643,12 +837,14 @@ std::vector<float> QwenImage21DiT::denoise(
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.gate_up_w, scratch_.s_act, bw.gate_up_s,
                 scratch_.gemm_i32, scratch_.big_bf16, n_img, 2 * MH, HID);
+            apply_mlp_in_loras(l, d_x_img, scale2_t, n_img);
             swiglu_convrot_quant_int8(
                 q_, scratch_.big_bf16, 2 * MH, 0,
                 scratch_.q_act, scratch_.s_act, n_img, MH, nullptr);
             int8_gemm_scale_bf16(
                 q_, scratch_.q_act, bw.mlp_out_w, scratch_.s_act, bw.mlp_out_s,
                 scratch_.gemm_i32, scratch_.block_out, n_img, HID, MH);
+            apply_mlp_out_loras(l, scratch_.big_bf16, n_img);
             gated_residual_single_bf16(q_, d_x_img, scratch_.block_out, gate2_t, n_img, HID);
         }
 
@@ -664,6 +860,10 @@ std::vector<float> QwenImage21DiT::denoise(
     std::vector<float> result(static_cast<size_t>(n_img) * CH);
     q_.memcpy(result.data(), d_img_f32, result.size() * sizeof(float)).wait();
 
+    if (d_lora_ln) sycl::free(d_lora_ln, q_);
+    if (d_lora_swi) sycl::free(d_lora_swi, q_);
+    if (d_lora_tmp_r) sycl::free(d_lora_tmp_r, q_);
+    if (d_lora_tmp_n) sycl::free(d_lora_tmp_n, q_);
     if (d_pref_k_stg) sycl::free(d_pref_k_stg, q_);
     if (d_pref_v_stg) sycl::free(d_pref_v_stg, q_);
     sycl::free(d_freqs_prefix, q_);

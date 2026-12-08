@@ -78,6 +78,7 @@ int main(int argc, char ** argv) {
         std::string vae_path = "/mnt/testowy/Models/Qwen-Image-2.1/vae/qwen_image_2.1_vae_bf16.safetensors";
         std::string tok_path = "/mnt/testowy/Models/Qwen-Image-2.1/text_encoders/tokenizer.json";
         std::vector<std::string> ref_paths;
+        std::vector<std::pair<std::string, float>> loras;
         int width = 1024;
         int height = 1024;
         int steps = 8;
@@ -97,6 +98,15 @@ int main(int argc, char ** argv) {
             else if (a == "-s" || a == "--steps") steps = std::stoi(need("--steps"));
             else if (a == "--seed") seed = std::stoull(need("--seed"));
             else if (a == "-r" || a == "--ref") ref_paths.push_back(need("--ref"));
+            else if (a == "--lora") {
+                std::string spec = need("--lora");
+                float sc = 1.0f;
+                if (auto col = spec.rfind(':'); col != std::string::npos) {
+                    sc = std::stof(spec.substr(col + 1));
+                    spec = spec.substr(0, col);
+                }
+                loras.emplace_back(spec, sc);
+            }
             else if (a == "--te-igpu") te_igpu = true;
         }
 
@@ -171,6 +181,10 @@ int main(int argc, char ** argv) {
         {
             auto t0 = std::chrono::steady_clock::now();
             arcflux::QwenImage21DiT dit(q_dit, dit_path);
+            for (const auto & [lp, ls] : loras) {
+                dit.add_lora(lp, ls);
+                std::printf("[LoRA] Loaded %s (scale=%.2f)\n", lp.c_str(), ls);
+            }
             auto t1 = std::chrono::steady_clock::now();
             latents = dit.denoise(txt_cond.data(), n_txt, refs, h_lat, w_lat, noise.data(), schedule);
             auto t2 = std::chrono::steady_clock::now();

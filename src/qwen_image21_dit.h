@@ -67,7 +67,29 @@ public:
     void release_scratch() { free_scratch(); }
     size_t vram_weights_bytes() const { return weight_bytes_; }
 
+    // Load a runtime BF16 LoRA adapter (diffusers / ai-toolkit / ComfyUI safetensors).
+    // Supports both fused img_mlp.gate_up and split img_mlp.gate_layer + img_mlp.proj.
+    void add_lora(const std::string & lora_safetensors_path, float scale = 1.0f);
+    void clear_loras();
+
 private:
+    struct LoraPair {
+        bf16 * a = nullptr;  // [rank, K] bf16
+        bf16 * b = nullptr;  // [N, rank] bf16 (pre-scaled by effective alpha/rank * scale)
+        int rank = 0;
+        int K = 0;
+        int N = 0;
+    };
+
+    struct BlockLora {
+        LoraPair to_q, to_k, to_v, to_out;
+        LoraPair gate_up, gate_layer, proj, mlp_out;
+    };
+
+    struct LoraAdapter {
+        BlockLora blocks[QwenImage21Config::NUM_LAYERS];
+        std::vector<void *> owned_ptrs;
+    };
     struct BlockWeights {
         int8_t * qkv_w      = nullptr;  // [12288, 4096] fused [to_q; to_k; to_v]
         float  * qkv_s      = nullptr;  // [12288]
@@ -104,10 +126,14 @@ private:
 
     void run_txt_in(const bf16 * d_txt_raw, int n_txt, bf16 * d_out);
     void run_timestep_mod(float sigma, bf16 * d_temb, bf16 * d_mod, bf16 * d_tmp4096);
+    void apply_lora_pair(
+        const LoraPair & lp, const bf16 * x_in, bf16 * out_dst,
+        int L, int out_stride, int out_col_offset, bf16 * tmp_r, bf16 * tmp_n);
 
     sycl::queue & q_;
     size_t weight_bytes_ = 0;
     std::vector<void *> owned_ptrs_;
+    std::vector<LoraAdapter> loras_;
 
     bf16 * img_in_w_        = nullptr;  // [4096, 64]
     bf16 * txt_norm_w_      = nullptr;  // [4096] (ZeroCenteredRMSNorm: +1.0f)
