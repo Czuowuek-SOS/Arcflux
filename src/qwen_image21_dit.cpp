@@ -142,6 +142,10 @@ std::vector<float> compute_rope_embed_3d_fp32(const float * ids, int L) {
 }
 
 std::vector<float> make_qwen21_schedule(int steps, float mu) {
+    // Official Qwen-Image-2.1 Turbo 8-step distilled ManualSigmas from Comfy-Org workflow
+    if (steps == 8) {
+        return {1.0f, 0.978453f, 0.95418f, 0.926626f, 0.89508f, 0.845148f, 0.704534f, 0.414568f, 0.0f};
+    }
     std::vector<float> sigmas(steps + 1);
     const float exp_mu = std::exp(mu);
     for (int i = 0; i <= steps; ++i) {
